@@ -25,6 +25,8 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.moe_permute import MoEWeightedUnpermute, padded_gather_reduce
+from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.sonic_moe import sonic_moe_ffn
 
 HIDDEN, INTERMEDIATE, EXPERTS, TOP_K = 2816, 704, 128, 8
 
@@ -127,6 +129,17 @@ def halo_block(combine=None):
     return run
 
 
+def sonic_block():
+    """``_compute_experts_grouped`` on the SonicMoE memory-efficient path at ``ep_size`` 1."""
+    combine = GluCombine.gelu_tanh()
+
+    def run(x, idx, w, gate_up_w, down_w):
+        token_idx, weights, _, offs, inv_map = sort_routing_by_expert(idx, w, EXPERTS, None)
+        return sonic_moe_ffn(x, gate_up_w, down_w, offs, token_idx, weights.to(x.dtype), inv_map, combine)
+
+    return run
+
+
 def bench(tokens: int) -> dict:
     torch.manual_seed(0)
     config = Gemma4TextConfig(
@@ -162,6 +175,7 @@ def bench(tokens: int) -> dict:
 
         variants[f"hf_{impl}"] = (hf_run, [x, w, hf.gate_up_proj, hf.down_proj], contextlib.nullcontext)
     variants["halo"] = (lambda: halo_block()(x, idx, w, gate_up_w, down_w), halo_params, contextlib.nullcontext)
+    variants["sonic"] = (lambda: sonic_block()(x, idx, w, gate_up_w, down_w), halo_params, contextlib.nullcontext)
     variants["halo_padded_gather"] = (
         lambda: padded_gather_block()(x, idx, w, gate_up_w, down_w),
         halo_params,

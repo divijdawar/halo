@@ -18,6 +18,12 @@ from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.sonic_moe import (
+    is_sonic_moe_supported,
+    sonic_moe_enabled,
+    sonic_moe_ffn,
+    warm_sonic_moe_kernels,
+)
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -169,7 +175,18 @@ class EPExpertComputeMixin:
             # packed tensor, run the recompute mid-forward and replay a dispatch the original pass has not made.
             with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
                 if grouped:
-                    self._warm_expert_gemm(device, dtype, hidden)
+                    if self._uses_sonic_moe(device, dtype):
+                        warm_sonic_moe_kernels(
+                            self.experts_per_rank,
+                            hidden,
+                            self._expert_intermediate_width(),
+                            top_k,
+                            self._fused_glu_mul,
+                            device,
+                            dtype,
+                        )
+                    else:
+                        self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if dispatched:
@@ -233,6 +250,28 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _sonic_moe_eligible(self) -> bool:
+        """Whether this layer's static layout and family overrides admit the SonicMoE memory-efficient FFN path."""
+        cls = type(self)
+        return (
+            sonic_moe_enabled()
+            and fused_glu_enabled()
+            and self._use_grouped_mm
+            and self._stores_fused_glu
+            and (self._lowp is None or not self._lowp.enabled)
+            and not self._expert_lora_attrs
+            and isinstance(self._fused_glu_mul, GluCombine)
+            and not hasattr(self, "gate_up_proj_bias")
+            and cls._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and cls._glu_ffn is EPExpertComputeMixin._glu_ffn
+            and cls._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+            and cls._expert_proj is EPExpertComputeMixin._expert_proj
+        )
+
+    def _uses_sonic_moe(self, device: torch.device, output_dtype: torch.dtype) -> bool:
+        """Whether this layer runs ``sonic_moe_ffn`` on ``(device, output_dtype)``."""
+        return self._sonic_moe_eligible() and is_sonic_moe_supported(device, output_dtype, self._fused_glu_mul)
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -244,6 +283,23 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
+        if self._uses_sonic_moe(tokens.device, output_dtype):
+            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+            sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                return sonic_moe_ffn(
+                    tokens.to(output_dtype),
+                    self.gate_up_proj.to(output_dtype),
+                    self.down_proj.to(output_dtype),
+                    offs,
+                    sorted_token_idx,
+                    sorted_weights.to(output_dtype),
+                    inv_map,
+                    self._fused_glu_mul,
+                )
+
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )

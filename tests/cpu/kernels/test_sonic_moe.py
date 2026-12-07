@@ -1,0 +1,248 @@
+"""CPU tests for SonicMoE: fp64 adjoint backward parity, edge cases (empty experts, empty dispatch, strided and
+broadcast grads, frozen input subsets), and eligibility / env-flag contracts."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.moe_permute import build_inv_map
+from halo.kernels.sonic_moe import is_sonic_moe_supported, sonic_moe_enabled, sonic_moe_ffn
+
+_COMBINES = (
+    GluCombine.gelu_tanh(),
+    GluCombine.silu(),
+    GluCombine.clamped_silu(limit=7.0, clamp_activated=False),
+    GluCombine.clamped_silu(limit=7.0, clamp_activated=True),
+    GluCombine.gptoss(alpha=1.702, limit=7.0),
+)
+
+
+def _reference_moe(recv_x, gate_up_proj, down_proj, offs, sorted_token_idx, sorted_weights, combine):
+    """Naive fp64 per-expert forward + ``index_add`` unpermute, the ground-truth reference."""
+    n_tokens, hidden = recv_x.shape
+    x_sorted = recv_x.index_select(0, sorted_token_idx)
+    outs = []
+    start = 0
+    for expert in range(gate_up_proj.shape[0]):
+        end = int(offs[expert])
+        if end > start:
+            z = x_sorted[start:end] @ gate_up_proj[expert]
+            h = combine.packed(z)
+            outs.append(h @ down_proj[expert])
+        start = end
+    if not outs:
+        return torch.zeros((n_tokens, hidden), dtype=recv_x.dtype)
+    y = torch.cat(outs, dim=0) * sorted_weights.unsqueeze(-1)
+    out = torch.zeros((n_tokens, hidden), dtype=recv_x.dtype)
+    return out.index_add(0, sorted_token_idx, y)
+
+
+def _build_routing(counts, n_tokens, top_k, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    n_sorted = sum(counts)
+    slots = torch.arange(n_tokens, dtype=torch.long).repeat_interleave(top_k)
+    sorted_token_idx = slots[torch.randperm(slots.numel(), generator=generator)[:n_sorted]]
+    offs = torch.cumsum(torch.tensor(counts, dtype=torch.int32), dim=0)
+    inv_map = build_inv_map(sorted_token_idx, n_tokens, top_k)
+    return sorted_token_idx, offs, inv_map
+
+
+@pytest.mark.parametrize("combine", _COMBINES, ids=lambda c: c.name)
+def test_fp64_adjoint_forward_and_backward_match_naive_reference(combine):
+    """Covers skewed counts with interior and trailing empty experts across every supported GLU combine."""
+    torch.manual_seed(7)
+    counts = (5, 0, 11, 3, 0, 7, 0)
+    n_tokens, top_k, hidden, intermediate = 9, 4, 16, 12
+    sorted_token_idx, offs, inv_map = _build_routing(counts, n_tokens, top_k, seed=3)
+    n_sorted = sum(counts)
+
+    x0 = torch.randn(n_tokens, hidden, dtype=torch.float64) * 0.4
+    w1_0 = torch.randn(len(counts), hidden, 2 * intermediate, dtype=torch.float64) * 0.2
+    w2_0 = torch.randn(len(counts), intermediate, hidden, dtype=torch.float64) * 0.2
+    s0 = torch.rand(n_sorted, dtype=torch.float64)
+    grad_out = torch.randn(n_tokens, hidden, dtype=torch.float64)
+
+    x, w1, w2, s = (t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0, s0))
+    out = sonic_moe_ffn(x, w1, w2, offs, sorted_token_idx, s, inv_map, combine)
+    out.backward(grad_out)
+
+    rx, rw1, rw2, rs = (t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0, s0))
+    ref = _reference_moe(rx, rw1, rw2, offs, sorted_token_idx, rs, combine)
+    ref.backward(grad_out)
+
+    for label, got, want in (
+        ("out", out, ref),
+        ("dx", x.grad, rx.grad),
+        ("dw1", w1.grad, rw1.grad),
+        ("dw2", w2.grad, rw2.grad),
+        ("dweights", s.grad, rs.grad),
+    ):
+        diff = (got - want).abs().max().item()
+        assert diff < 1e-12, f"{combine.name}/{label}: max diff {diff:.3e}"
+    # Empty experts must receive exact zero weight gradients.
+    for expert, count in enumerate(counts):
+        if count == 0:
+            assert w1.grad[expert].abs().max().item() == 0.0
+            assert w2.grad[expert].abs().max().item() == 0.0
+
+
+def test_empty_dispatch_returns_zero_output_and_zero_grads():
+    counts = (0, 0, 0, 0)
+    n_tokens, top_k, hidden, intermediate = 6, 4, 16, 8
+    sorted_token_idx, offs, inv_map = _build_routing(counts, n_tokens, top_k)
+
+    x = torch.randn(n_tokens, hidden, dtype=torch.float64, requires_grad=True)
+    w1 = torch.randn(len(counts), hidden, 2 * intermediate, dtype=torch.float64, requires_grad=True)
+    w2 = torch.randn(len(counts), intermediate, hidden, dtype=torch.float64, requires_grad=True)
+    s = torch.empty(0, dtype=torch.float64, requires_grad=True)
+
+    out = sonic_moe_ffn(x, w1, w2, offs, sorted_token_idx, s, inv_map, GluCombine.gelu_tanh())
+    assert out.shape == (n_tokens, hidden)
+    assert out.abs().max().item() == 0.0
+    out.sum().backward()
+
+    assert x.grad is not None and x.grad.abs().max().item() == 0.0
+    assert w1.grad is not None and w1.grad.shape == w1.shape and w1.grad.abs().max().item() == 0.0
+    assert w2.grad is not None and w2.grad.shape == w2.shape and w2.grad.abs().max().item() == 0.0
+    assert s.grad is not None and s.grad.shape == s.shape
+
+
+def test_strided_and_broadcast_grads_match_reference():
+    torch.manual_seed(11)
+    counts = (4, 6, 2)
+    n_tokens, top_k, hidden, intermediate = 5, 4, 16, 8
+    sorted_token_idx, offs, inv_map = _build_routing(counts, n_tokens, top_k, seed=5)
+    n_sorted = sum(counts)
+
+    x0 = torch.randn(n_tokens, hidden, dtype=torch.float64)
+    w1_0 = torch.randn(len(counts), hidden, 2 * intermediate, dtype=torch.float64) * 0.2
+    w2_0 = torch.randn(len(counts), intermediate, hidden, dtype=torch.float64) * 0.2
+    s0 = torch.rand(n_sorted, dtype=torch.float64)
+
+    padded_grad = torch.randn(n_tokens, hidden + 12, dtype=torch.float64)[:, :hidden]
+    assert padded_grad.stride() == (hidden + 12, 1)
+
+    for grad in (padded_grad, torch.ones(1, 1, dtype=torch.float64).expand(n_tokens, hidden)):
+        x, w1, w2, s = (t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0, s0))
+        sonic_moe_ffn(x, w1, w2, offs, sorted_token_idx, s, inv_map, GluCombine.gelu_tanh()).backward(grad)
+        rx, rw1, rw2, rs = (t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0, s0))
+        _reference_moe(rx, rw1, rw2, offs, sorted_token_idx, rs, GluCombine.gelu_tanh()).backward(grad)
+        for got, want in ((x.grad, rx.grad), (w1.grad, rw1.grad), (w2.grad, rw2.grad), (s.grad, rs.grad)):
+            assert (got - want).abs().max().item() < 1e-12
+
+
+@pytest.mark.parametrize(
+    ("req_x", "req_w1", "req_w2", "req_s"),
+    [
+        (True, False, False, False),
+        (False, False, True, False),
+        (False, True, False, False),
+        (False, False, False, True),
+        (True, True, True, False),
+    ],
+)
+def test_frozen_input_subsets_produce_exact_grads_only_for_trainable_inputs(req_x, req_w1, req_w2, req_s):
+    torch.manual_seed(13)
+    counts = (3, 5, 4)
+    n_tokens, top_k, hidden, intermediate = 6, 4, 16, 8
+    sorted_token_idx, offs, inv_map = _build_routing(counts, n_tokens, top_k, seed=9)
+    n_sorted = sum(counts)
+
+    x0 = torch.randn(n_tokens, hidden, dtype=torch.float64)
+    w1_0 = torch.randn(len(counts), hidden, 2 * intermediate, dtype=torch.float64) * 0.2
+    w2_0 = torch.randn(len(counts), intermediate, hidden, dtype=torch.float64) * 0.2
+    s0 = torch.rand(n_sorted, dtype=torch.float64)
+    grad_out = torch.randn(n_tokens, hidden, dtype=torch.float64)
+
+    x = x0.clone().requires_grad_(req_x)
+    w1 = w1_0.clone().requires_grad_(req_w1)
+    w2 = w2_0.clone().requires_grad_(req_w2)
+    s = s0.clone().requires_grad_(req_s)
+    sonic_moe_ffn(x, w1, w2, offs, sorted_token_idx, s, inv_map, GluCombine.gelu_tanh()).backward(grad_out)
+
+    rx = x0.clone().requires_grad_(req_x)
+    rw1 = w1_0.clone().requires_grad_(req_w1)
+    rw2 = w2_0.clone().requires_grad_(req_w2)
+    rs = s0.clone().requires_grad_(req_s)
+    _reference_moe(rx, rw1, rw2, offs, sorted_token_idx, rs, GluCombine.gelu_tanh()).backward(grad_out)
+
+    for req, tensor, ref_tensor in ((req_x, x, rx), (req_w1, w1, rw1), (req_w2, w2, rw2), (req_s, s, rs)):
+        if req:
+            assert tensor.grad is not None and (tensor.grad - ref_tensor.grad).abs().max().item() < 1e-12
+        else:
+            assert tensor.grad is None
+
+
+def test_env_flag_and_support_predicate(monkeypatch):
+    monkeypatch.delenv("HALO_SONIC_MOE", raising=False)
+    assert sonic_moe_enabled() is True
+    monkeypatch.setenv("HALO_SONIC_MOE", "0")
+    assert sonic_moe_enabled() is False
+
+    assert is_sonic_moe_supported(torch.device("cpu"), torch.bfloat16, GluCombine.gelu_tanh()) is False
+    with patch("halo.kernels.sonic_moe.supports_grouped_mm", return_value=True):
+        cuda = torch.device("cuda:0")
+        assert is_sonic_moe_supported(cuda, torch.bfloat16, GluCombine.gelu_tanh()) is True
+        assert is_sonic_moe_supported(cuda, torch.float16, GluCombine.silu()) is True
+        assert is_sonic_moe_supported(cuda, torch.float32, GluCombine.gelu_tanh()) is False
+        assert is_sonic_moe_supported(cuda, torch.bfloat16, None) is False
+
+
+def _make_eligible_layer(cls=EPExpertComputeMixin):
+    layer = cls()
+    layer._use_grouped_mm = True
+    layer.gate_up_proj = torch.empty(0)
+    layer._lowp = None
+    layer._expert_lora_attrs = frozenset()
+    layer._fused_glu_mul = GluCombine.gelu_tanh()
+    return layer
+
+
+def test_ep_expert_compute_sonic_moe_eligibility(monkeypatch):
+    monkeypatch.delenv("HALO_SONIC_MOE", raising=False)
+    monkeypatch.delenv("HALO_FUSED_GLU", raising=False)
+    assert _make_eligible_layer()._sonic_moe_eligible() is True
+
+    monkeypatch.setenv("HALO_SONIC_MOE", "0")
+    assert _make_eligible_layer()._sonic_moe_eligible() is False
+    monkeypatch.delenv("HALO_SONIC_MOE", raising=False)
+
+    monkeypatch.setenv("HALO_FUSED_GLU", "0")
+    assert _make_eligible_layer()._sonic_moe_eligible() is False
+    monkeypatch.delenv("HALO_FUSED_GLU", raising=False)
+
+    no_grouped = _make_eligible_layer()
+    no_grouped._use_grouped_mm = False
+    assert no_grouped._sonic_moe_eligible() is False
+
+    separate_glu = _make_eligible_layer()
+    del separate_glu.gate_up_proj
+    assert separate_glu._sonic_moe_eligible() is False
+
+    lowp_layer = _make_eligible_layer()
+    lowp_layer._lowp = SimpleNamespace(enabled=True)
+    assert lowp_layer._sonic_moe_eligible() is False
+
+    lora_layer = _make_eligible_layer()
+    lora_layer._expert_lora_attrs = frozenset({"gate_up_proj"})
+    assert lora_layer._sonic_moe_eligible() is False
+
+    biased_layer = _make_eligible_layer()
+    biased_layer.gate_up_proj_bias = torch.empty(0)
+    assert biased_layer._sonic_moe_eligible() is False
+
+    no_combine = _make_eligible_layer()
+    no_combine._fused_glu_mul = None
+    assert no_combine._sonic_moe_eligible() is False
+
+    for method in ("_grouped_expert_ffn", "_glu_ffn", "_expert_base_proj", "_expert_proj"):
+        sub_cls = type(f"Override_{method}", (EPExpertComputeMixin,), {method: lambda self, *a, **kw: None})
+        assert _make_eligible_layer(sub_cls)._sonic_moe_eligible() is False
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

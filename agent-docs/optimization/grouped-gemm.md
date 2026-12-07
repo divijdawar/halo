@@ -92,6 +92,14 @@ The fused kernels take 2.19 / 3.42 / 10.87 ms at 2k / 8k / 32k tokens against 2.
 
 End to end, these kernels together with the fused GLU, torch's fused RMSNorm on four families and AdamWBF16's folded gradient clip run Gemma 4 26B-A4B full SFT at 2,048 tokens at 11,152 cluster tok/s against 8,984 without them, 1.24× faster, most of it from the optimizer. That ran on 2× B300 at `ep2` with peak memory unchanged. At 4,096 tokens gpt-oss-20b gains 1.25×, Qwen3-30B-A3B 1.12× and GLM-4.7-Flash 1.09×.
 
+### SonicMoE memory-efficient FFN
+
+On standard bf16 and fp16 fused-GLU layers without expert LoRA, lowp or a family-specific FFN override, `_compute_experts_grouped` in `halo/distributed/expert_parallel/moe_layer/compute.py` routes through `sonic_moe_ffn` in `halo/kernels/sonic_moe.py`. Separate-GLU layouts such as Qwen3, Bailing and ETP runs, biased GptOss experts, gateless Nemotron-H layers, Inkling2 quantized base banks and expert-LoRA runs keep the separate permute, grouped GEMM, GLU and unpermute path.
+
+The separate path saves five per-layer tensors from forward to backward: `sorted_tokens`, `gate_up`, `act_out`, `expert_out` and the routing metadata. `sonic_moe_ffn` saves only `recv_x` and `gate_up`. In backward it re-gathers `sorted_tokens` only when `gate_up_proj` needs a gradient, runs `dh_unweighted = dY_sorted @ down_proj.T`, and launches `_sonic_glu_bwd_grad_w_kernel` to recompute `h = GLU(gate_up)` in registers. Because `<dY, h @ down_proj> == <dY @ down_proj.T, h>`, that same pass accumulates the routing-weight gradient `<dh_unweighted, h>` in fp32 without saving `expert_out`, while writing `h * weights` for `down_proj`'s weight gradient and `d(gate_up)` for the upstream GEMMs.
+
+On CUDA, `sonic_moe_ffn` runs `F.grouped_mm` for the forward and backward grouped GEMMs and `_sonic_glu_bwd_grad_w_kernel` for the fused GLU-recompute and adjoint router-weight backward. Each EP layer's construction line logs `sonic_moe=yes` or `sonic_moe=no`, and `warm_sonic_moe_kernels` precompiles the forward and backward kernels before the first DeepEP dispatch. Set `HALO_SONIC_MOE=0` (or `HALO_FUSED_GLU=0`) to disable this path and return to the separate calls ([Troubleshooting](../reference/troubleshooting.md#turning-off-a-fused-kernel)).
+
 ## Throughput tuning beyond the kernel
 
 The grouped GEMM is one part of an EP step, beside the all-to-all dispatch and combine, the permute, attention and the optimizer. The general sequence and batch playbook is in [Throughput Benchmarks](throughput-benchmarks.md#maximizing-throughput-sequence--batch). The kernel-side levers below were measured on 8× B300 (compute capability 10.3, PyTorch 2.11+cu130, FA4, bf16):

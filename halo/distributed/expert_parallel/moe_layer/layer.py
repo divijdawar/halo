@@ -22,7 +22,7 @@ from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
-from halo.hardware import current_device
+from halo.hardware import current_device, supports_grouped_mm
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -258,6 +258,7 @@ class EPMoELayerBase(
         fields += [
             *extras,
             f"grouped_mm={self._use_grouped_mm}",
+            f"sonic_moe={'yes' if (self._sonic_moe_eligible() and supports_grouped_mm()) else 'no'}",
             f"glu_combine={self._glu_combine_name()}",
             f"fp32_router={self.fp32_router}",
             f"fp32_experts={self.fp32_experts}",
