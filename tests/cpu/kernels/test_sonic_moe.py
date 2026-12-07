@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
+from halo.kernels import fused_glu
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.moe_permute import build_inv_map
 from halo.kernels.sonic_moe import is_sonic_moe_supported, sonic_moe_enabled, sonic_moe_ffn
@@ -204,16 +205,16 @@ def _make_eligible_layer(cls=EPExpertComputeMixin):
 
 def test_ep_expert_compute_sonic_moe_eligibility(monkeypatch):
     monkeypatch.delenv("HALO_SONIC_MOE", raising=False)
-    monkeypatch.delenv("HALO_FUSED_GLU", raising=False)
+    monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
     assert _make_eligible_layer()._sonic_moe_eligible() is True
 
     monkeypatch.setenv("HALO_SONIC_MOE", "0")
     assert _make_eligible_layer()._sonic_moe_eligible() is False
     monkeypatch.delenv("HALO_SONIC_MOE", raising=False)
 
-    monkeypatch.setenv("HALO_FUSED_GLU", "0")
+    monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", False)
     assert _make_eligible_layer()._sonic_moe_eligible() is False
-    monkeypatch.delenv("HALO_FUSED_GLU", raising=False)
+    monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
 
     no_grouped = _make_eligible_layer()
     no_grouped._use_grouped_mm = False

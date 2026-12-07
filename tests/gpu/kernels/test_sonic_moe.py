@@ -208,7 +208,7 @@ def test_warmup_prevents_mid_step_triton_compiles():
 
 def test_peak_activation_memory_savings_gemma4_ep2():
     """On Gemma 4 EP2 (4096 tokens, E=64, H=2816, I=704, top_k=8), SonicMoE drops ``sorted_tokens``, ``act_out`` and
-    ``expert_out`` from the saved-tensor set, cutting per-layer saved activations by >=65% and 4-layer peak extra
+    ``expert_out`` from the saved-tensor set, cutting per-layer saved activations by >=65% and 8-layer peak extra
     fwd+bwd memory by >=35%."""
     device, dtype = torch.device("cuda"), torch.bfloat16
     n_tokens, experts, hidden, intermediate, top_k = 4096, 64, 2816, 704, 8
@@ -219,8 +219,8 @@ def test_peak_activation_memory_savings_gemma4_ep2():
     n_sorted = sum(counts)
 
     x = torch.randn((n_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
-    w1 = torch.randn((experts, hidden, 2 * intermediate), device=device, dtype=dtype, requires_grad=True) * 0.02
-    w2 = torch.randn((experts, intermediate, hidden), device=device, dtype=dtype, requires_grad=True) * 0.02
+    w1 = (torch.randn((experts, hidden, 2 * intermediate), device=device, dtype=dtype) * 0.02).requires_grad_(True)
+    w2 = (torch.randn((experts, intermediate, hidden), device=device, dtype=dtype) * 0.02).requires_grad_(True)
     s = torch.rand((n_sorted,), device=device, dtype=dtype, requires_grad=True)
     grad = torch.randn((n_tokens, hidden), device=device, dtype=dtype)
 
@@ -263,11 +263,11 @@ def test_peak_activation_memory_savings_gemma4_ep2():
         f"expected >=65% saved-activation reduction, got {saved_reduction:.1%} ({sonic_saved} vs {base_saved})"
     )
 
-    _, base_peak = measure(baseline, n_layers=4)
-    _, sonic_peak = measure(sonic, n_layers=4)
+    _, base_peak = measure(baseline, n_layers=8)
+    _, sonic_peak = measure(sonic, n_layers=8)
     peak_reduction = 1.0 - sonic_peak / base_peak
     assert peak_reduction >= 0.35, (
-        f"expected >=35% 4-layer peak extra memory reduction, got {peak_reduction:.1%} ({sonic_peak} vs {base_peak})"
+        f"expected >=35% 8-layer peak extra memory reduction, got {peak_reduction:.1%} ({sonic_peak} vs {base_peak})"
     )
 
 
