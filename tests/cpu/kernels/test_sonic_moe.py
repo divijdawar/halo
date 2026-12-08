@@ -14,8 +14,12 @@ from halo.kernels.moe_permute import build_inv_map
 from halo.kernels.sonic_moe import (
     _QUACK_CLUSTER_M,
     _QUACK_CLUSTER_N,
+    _QUACK_LARGE_GATHER_SWIZZLE,
+    _QUACK_MAX_SWIZZLE,
+    _QUACK_SMALL_TILE_M,
     _QUACK_TILE_M,
     _QUACK_TILE_N,
+    _alloc_ragged_rows,
     _make_cu_seqlens,
     _make_padded_a_idx,
     _quack_run_role,
@@ -295,8 +299,8 @@ def test_quack_gather_predicate_and_cu_seqlens():
         assert _use_quack_gather(fake_x, fake_w1, fake_w2) is False
 
 
-def test_quack_run_role_reuses_1cta_plan_across_varying_shapes(monkeypatch):
-    monkeypatch.setattr("halo.kernels.sonic_moe._QUACK_PLAN_CACHE", {})
+def test_quack_run_role_reuses_plan_across_varying_shapes(monkeypatch):
+    monkeypatch.setattr("halo.kernels.sonic_moe._quack_plan_cache", {})
     dispatches: list[tuple] = []
     replays: list[tuple] = []
     fake_plan = object()
@@ -321,10 +325,37 @@ def test_quack_run_role_reuses_1cta_plan_across_varying_shapes(monkeypatch):
         idx2 = torch.zeros(43, dtype=torch.int32)
         _quack_run_role("fwd_w1", a2, b, d2, cu_seqlens_m=cu, a_idx=idx2)
 
-    assert len(dispatches) == 1
-    assert len(replays) == 1
-    assert dispatches[0][0][5:9] == (_QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
-    assert replays[0][0][0] is fake_plan
+        # Large-M tier (257..1024 rows/expert) dispatches 256x256 sw=8 and replays across shape changes.
+        d3 = torch.empty((2048, 64), dtype=torch.bfloat16)
+        idx3 = torch.zeros(2048, dtype=torch.int32)
+        _quack_run_role("fwd_w1", a1, b, d3, cu_seqlens_m=cu, a_idx=idx3)
+        d4 = torch.empty((2500, 64), dtype=torch.bfloat16)
+        idx4 = torch.zeros(2500, dtype=torch.int32)
+        _quack_run_role("fwd_w1", a2, b, d4, cu_seqlens_m=cu, a_idx=idx4)
+
+        # Very-large-M fwd_w1 tier (> 1024 rows/expert) dispatches 256x256 sw=1 and replays across shape changes.
+        d5 = torch.empty((5000, 64), dtype=torch.bfloat16)
+        idx5 = torch.zeros(5000, dtype=torch.int32)
+        _quack_run_role("fwd_w1", a1, b, d5, cu_seqlens_m=cu, a_idx=idx5)
+        d6 = torch.empty((6000, 64), dtype=torch.bfloat16)
+        idx6 = torch.zeros(6000, dtype=torch.int32)
+        _quack_run_role("fwd_w1", a2, b, d6, cu_seqlens_m=cu, a_idx=idx6)
+
+    assert len(dispatches) == 3
+    assert len(replays) == 3
+    assert dispatches[0][0][5:9] == (_QUACK_SMALL_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
+    assert dispatches[0][1]["max_swizzle_size"] == _QUACK_MAX_SWIZZLE
+    assert dispatches[1][0][5:9] == (_QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
+    assert dispatches[1][1]["max_swizzle_size"] == _QUACK_MAX_SWIZZLE
+    assert dispatches[2][0][5:9] == (_QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
+    assert dispatches[2][1]["max_swizzle_size"] == _QUACK_LARGE_GATHER_SWIZZLE
+    assert all(r[0][0] is fake_plan for r in replays)
+
+
+def test_alloc_ragged_rows_handles_empty_and_cpu_shapes():
+    for shape in ((0, 8), (4, 16), (17, 32)):
+        out = _alloc_ragged_rows(*shape, device=torch.device("cpu"), dtype=torch.bfloat16)
+        assert out.shape == shape and out.dtype == torch.bfloat16 and out.is_contiguous()
 
 
 if __name__ == "__main__":
