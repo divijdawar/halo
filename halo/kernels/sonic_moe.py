@@ -6,6 +6,8 @@ activation in registers inside the backward kernel and using ``<dY @ W2^T, h>`` 
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -16,6 +18,7 @@ from halo.env import env_flag
 from halo.hardware import supports_grouped_mm
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.jit_cache import silence_cute_dsl_deprecations
 from halo.kernels.moe_permute import build_inv_map, gather_reduce_rows
 
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16})
@@ -28,6 +31,111 @@ _BLOCK_I_MAX = 1024
 _BLOCK_I_MIN = 16
 _WARMUP_ROWS_SMALL = 1
 _WARMUP_STRIDE_PAD = 64
+_QUACK_TMA_ALIGN = 8
+# Fixed 1-CTA SM100 tile config: avoids 2-CTA gather_A non-leader DSMEM cp.async hazards on unbalanced DeepEP counts
+# and keeps tile_n=128 aligned with Gemma 4's 2816/1408 widths without mid-step autotuning.
+_QUACK_TILE_M = 128
+_QUACK_TILE_N = 128
+_QUACK_CLUSTER_M = 1
+_QUACK_CLUSTER_N = 1
+_QUACK_MAX_SWIZZLE = 8
+
+# (role, dtype, device_index) -> immutable quack _GemmPlan. Keyed independent of dynamic DeepEP (n_tokens, n_sorted)
+# so every training step replays the pre-built symbolic plan via ``run_gemm_plan`` with zero plan-cache misses.
+_QUACK_PLAN_CACHE: dict[tuple[str, torch.dtype, int], object] = {}
+
+
+@functools.lru_cache(maxsize=1)
+def _quack_gemm_ops() -> tuple[object, object] | None:
+    """Return ``(gemm_dispatch, run_gemm_plan)`` from ``quack.gemm_interface`` when installed, else ``None``."""
+    silence_cute_dsl_deprecations()
+    try:
+        from quack.gemm_interface import gemm_dispatch, run_gemm_plan  # noqa: PLC0415 — optional SM100 CuTe-DSL dep
+
+        return gemm_dispatch, run_gemm_plan
+    except Exception:
+        return None
+
+
+def _use_quack_gather(recv_x: torch.Tensor, gate_up_proj: torch.Tensor, down_proj: torch.Tensor) -> bool:
+    """Whether to route SonicMoE's grouped GEMMs through Quack's SM100 CuTe-DSL ``gather_A`` / ``varlen_k`` kernels,
+    eliminating the ``x_sorted`` and ``dy_gathered`` HBM copies in forward and backward."""
+    if not recv_x.is_cuda or recv_x.dtype not in _SUPPORTED_DTYPES:
+        return False
+    if torch.cuda.get_device_capability(recv_x.device)[0] < 10:
+        return False
+    hidden = recv_x.shape[-1]
+    intermediate = down_proj.shape[-2]
+    if hidden % _QUACK_TMA_ALIGN != 0 or intermediate % _QUACK_TMA_ALIGN != 0:
+        return False
+    return gate_up_proj.shape[-1] == 2 * intermediate and _quack_gemm_ops() is not None
+
+
+def _make_cu_seqlens(offs_i32: torch.Tensor) -> torch.Tensor:
+    """Prepend ``0`` to cumulative expert ends ``[E]`` -> ``[E + 1]`` int32 for Quack varlen GEMMs."""
+    return F.pad(offs_i32, (1, 0))
+
+
+def _make_padded_a_idx(sorted_token_idx: torch.Tensor) -> torch.Tensor:
+    """Cast routing indices to int32 with ``_QUACK_TILE_M`` trailing mapped zeros in the backing buffer so
+    ``a_prefetch_warp`` loads near the end of an ``expandable_segments`` page never touch unmapped virtual memory."""
+    n_sorted = sorted_token_idx.shape[0]
+    buf = torch.zeros((n_sorted + _QUACK_TILE_M,), device=sorted_token_idx.device, dtype=torch.int32)
+    buf[:n_sorted] = sorted_token_idx.to(torch.int32)
+    return buf[:n_sorted]
+
+
+def _quack_run_role(
+    role: str,
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    cu_seqlens_m: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    a_idx: torch.Tensor | None = None,
+) -> None:
+    """Execute one SM100 Quack grouped GEMM using a cached 1-CTA ``_GemmPlan`` keyed only by ``(role, dtype, device)``.
+
+    Caller passes tensors in Quack kernel orientation (``mat_b`` already transposed to ``[E, N, K]`` or ``[N, total_K]``).
+    First call builds and runs the plan via ``gemm_dispatch``; subsequent calls replay ``run_gemm_plan`` directly
+    across any dynamic ``(n_tokens, n_sorted)`` without re-keying Quack's shape-specific ``_gemm_plan_cache``.
+    """
+    gemm_dispatch, run_gemm_plan = _quack_gemm_ops()
+    key = (role, mat_a.dtype, mat_a.device.index if mat_a.device.index is not None else 0)
+    plan = _QUACK_PLAN_CACHE.get(key)
+    if plan is None:
+        plan = gemm_dispatch(
+            mat_a,
+            mat_b,
+            out,
+            None,
+            None,
+            _QUACK_TILE_M,
+            _QUACK_TILE_N,
+            _QUACK_CLUSTER_M,
+            _QUACK_CLUSTER_N,
+            1,
+            pingpong=False,
+            persistent=True,
+            is_dynamic_persistent=True,
+            max_swizzle_size=_QUACK_MAX_SWIZZLE,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=a_idx,
+        )
+        _QUACK_PLAN_CACHE[key] = plan
+    else:
+        run_gemm_plan(
+            plan,
+            mat_a,
+            mat_b,
+            out,
+            None,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=a_idx,
+        )
 
 
 @triton.jit
@@ -309,7 +417,11 @@ def _sonic_glu_bwd_grad_w(
 
 
 class _SonicMoEFunction(torch.autograd.Function):
-    """Fused MoE forward and memory-efficient SonicMoE backward saving only ``recv_x`` and ``gate_up``."""
+    """Fused MoE forward and memory-efficient SonicMoE backward saving only ``recv_x`` and ``gate_up``.
+
+    On SM100+ with ``quack-kernels`` installed, uses CuTe-DSL ``gather_A`` / ``varlen_k`` grouped GEMMs so neither
+    ``x_sorted`` nor ``dy_gathered`` is ever materialized in HBM. Falls back to ``F.grouped_mm`` elsewhere.
+    """
 
     @staticmethod
     def forward(
@@ -327,12 +439,40 @@ class _SonicMoEFunction(torch.autograd.Function):
         n_sorted = sorted_token_idx.shape[0]
         ctx.combine = combine
         ctx.n_sorted = n_sorted
+        use_quack = n_sorted > 0 and _use_quack_gather(recv_x, gate_up_proj, down_proj)
+        ctx.use_quack = use_quack
 
         if n_sorted == 0:
             ctx.save_for_backward(
                 recv_x, None, gate_up_proj, down_proj, offs_i32, sorted_token_idx, sorted_weights, inv_map
             )
             return torch.zeros((inv_map.shape[0], down_proj.shape[-1]), device=recv_x.device, dtype=recv_x.dtype)
+
+        if use_quack:
+            recv_x = recv_x.contiguous()
+            gate_up_proj = gate_up_proj.contiguous()
+            down_proj = down_proj.contiguous()
+            cu_seqlens = _make_cu_seqlens(offs_i32)
+            sorted_idx_i32 = _make_padded_a_idx(sorted_token_idx)
+            z = torch.empty((n_sorted, gate_up_proj.shape[-1]), device=recv_x.device, dtype=recv_x.dtype)
+            _quack_run_role(
+                "fwd_w1",
+                recv_x,
+                gate_up_proj.transpose(-2, -1),
+                z,
+                cu_seqlens_m=cu_seqlens,
+                a_idx=sorted_idx_i32,
+            )
+            h = combine.packed(z).contiguous()
+            y = torch.empty((n_sorted, down_proj.shape[-1]), device=recv_x.device, dtype=recv_x.dtype)
+            _quack_run_role("fwd_w2", h, down_proj.transpose(-2, -1), y, cu_seqlens_m=cu_seqlens)
+            del h
+            out = gather_reduce_rows(y, inv_map, sorted_weights)
+            del y
+            ctx.save_for_backward(
+                recv_x, z, gate_up_proj, down_proj, cu_seqlens, sorted_idx_i32, sorted_weights, inv_map
+            )
+            return out
 
         x_sorted = recv_x.index_select(0, sorted_token_idx)
         z = _grouped_mm_forward(x_sorted, gate_up_proj, offs_i32)
@@ -348,7 +488,7 @@ class _SonicMoEFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        recv_x, z, gate_up_proj, down_proj, offs_i32, sorted_token_idx, sorted_weights, inv_map = ctx.saved_tensors
+        recv_x, z, gate_up_proj, down_proj, offs_or_cu, sorted_token_idx, sorted_weights, inv_map = ctx.saved_tensors
         needs_x, needs_w1, needs_w2, _, _, needs_w = ctx.needs_input_grad[:6]
 
         if ctx.n_sorted == 0:
@@ -361,16 +501,82 @@ class _SonicMoEFunction(torch.autograd.Function):
         if not (needs_x or needs_w1 or needs_w2 or needs_w):
             return None, None, None, None, None, None, None, None
 
+        combine = ctx.combine
+        dx = dw1 = dw2 = dw = None
+        needs_upstream = needs_x or needs_w1
+
+        if ctx.use_quack:
+            cu_seqlens = offs_or_cu
+            grad_out = grad_out.to(down_proj.dtype).contiguous()
+            n_sorted = ctx.n_sorted
+
+            if needs_upstream or needs_w:
+                dh_unweighted = torch.empty(
+                    (n_sorted, down_proj.shape[-2]), device=grad_out.device, dtype=grad_out.dtype
+                )
+                _quack_run_role(
+                    "bwd_dh",
+                    grad_out,
+                    down_proj,
+                    dh_unweighted,
+                    cu_seqlens_m=cu_seqlens,
+                    a_idx=sorted_token_idx,
+                )
+                dz, h_weighted, grad_w = _sonic_glu_bwd_grad_w(
+                    z,
+                    dh_unweighted,
+                    sorted_weights,
+                    combine,
+                    compute_grad_w=needs_w,
+                    compute_h_weighted=needs_w2,
+                    compute_dz=needs_upstream,
+                )
+                del dh_unweighted
+                if needs_w:
+                    dw = grad_w.to(sorted_weights.dtype)
+            else:
+                h_weighted = (combine.packed(z) * sorted_weights.unsqueeze(-1).to(z.dtype)).contiguous()
+                dz = None
+
+            if needs_w2:
+                dw2 = torch.empty_like(down_proj)
+                _quack_run_role(
+                    "bwd_dw2",
+                    grad_out.transpose(0, 1),
+                    h_weighted.transpose(0, 1),
+                    dw2.transpose(-2, -1),
+                    cu_seqlens_k=cu_seqlens,
+                    a_idx=sorted_token_idx,
+                )
+            del h_weighted
+
+            if needs_w1:
+                dw1 = torch.empty_like(gate_up_proj)
+                _quack_run_role(
+                    "bwd_dw1",
+                    recv_x.transpose(0, 1),
+                    dz.transpose(0, 1),
+                    dw1,
+                    cu_seqlens_k=cu_seqlens,
+                    a_idx=sorted_token_idx,
+                )
+
+            if needs_x:
+                dx_sorted = torch.empty((n_sorted, recv_x.shape[-1]), device=recv_x.device, dtype=dz.dtype)
+                _quack_run_role("bwd_dx", dz, gate_up_proj, dx_sorted, cu_seqlens_m=cu_seqlens)
+                del dz
+                dx = gather_reduce_rows(dx_sorted, inv_map).to(recv_x.dtype)
+                del dx_sorted
+
+            return dx, dw1, dw2, None, None, dw, None, None
+
+        offs_i32 = offs_or_cu
         grad_out = grad_out.to(down_proj.dtype)
         # Materialize broadcast gradients (e.g. .sum().backward()) while leaving DeepEP row-strided buffers in place.
         if grad_out.stride(-1) != 1 or any(stride == 0 for stride in grad_out.stride()):
             grad_out = grad_out.contiguous()
 
         dy_gathered = grad_out.index_select(0, sorted_token_idx)
-        combine = ctx.combine
-
-        dx = dw1 = dw2 = dw = None
-        needs_upstream = needs_x or needs_w1
 
         if needs_upstream or needs_w:
             dh_unweighted = _grouped_mm_forward(dy_gathered, down_proj.transpose(-2, -1), offs_i32)

@@ -11,7 +11,19 @@ from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMi
 from halo.kernels import fused_glu
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.moe_permute import build_inv_map
-from halo.kernels.sonic_moe import is_sonic_moe_supported, sonic_moe_enabled, sonic_moe_ffn
+from halo.kernels.sonic_moe import (
+    _QUACK_CLUSTER_M,
+    _QUACK_CLUSTER_N,
+    _QUACK_TILE_M,
+    _QUACK_TILE_N,
+    _make_cu_seqlens,
+    _make_padded_a_idx,
+    _quack_run_role,
+    _use_quack_gather,
+    is_sonic_moe_supported,
+    sonic_moe_enabled,
+    sonic_moe_ffn,
+)
 
 _COMBINES = (
     GluCombine.gelu_tanh(),
@@ -243,6 +255,76 @@ def test_ep_expert_compute_sonic_moe_eligibility(monkeypatch):
     for method in ("_grouped_expert_ffn", "_glu_ffn", "_expert_base_proj", "_expert_proj"):
         sub_cls = type(f"Override_{method}", (EPExpertComputeMixin,), {method: lambda self, *a, **kw: None})
         assert _make_eligible_layer(sub_cls)._sonic_moe_eligible() is False
+
+
+def test_quack_gather_predicate_and_cu_seqlens():
+    offs = torch.tensor([3, 3, 10, 15], dtype=torch.int32)
+    cu = _make_cu_seqlens(offs)
+    assert cu.dtype == torch.int32 and cu.tolist() == [0, 3, 3, 10, 15]
+
+    idx = torch.tensor([2, 0, 5, 1], dtype=torch.long)
+    padded = _make_padded_a_idx(idx)
+    assert padded.dtype == torch.int32 and padded.shape == (4,) and padded.is_contiguous()
+    assert padded.tolist() == [2, 0, 5, 1]
+    assert padded.untyped_storage().nbytes() >= (4 + _QUACK_TILE_M) * 4
+
+    x_cpu = torch.empty((4, 16), dtype=torch.bfloat16)
+    w1_cpu = torch.empty((2, 16, 32), dtype=torch.bfloat16)
+    w2_cpu = torch.empty((2, 16, 16), dtype=torch.bfloat16)
+    assert _use_quack_gather(x_cpu, w1_cpu, w2_cpu) is False
+
+    fake_x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:0"), shape=(4, 16))
+    fake_w1 = SimpleNamespace(shape=(2, 16, 32))
+    fake_w2 = SimpleNamespace(shape=(2, 16, 16))
+    with (
+        patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(10, 0)),
+        patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=(object(), object())),
+    ):
+        assert _use_quack_gather(fake_x, fake_w1, fake_w2) is True
+        unaligned_x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:0"), shape=(4, 12))
+        assert _use_quack_gather(unaligned_x, fake_w1, fake_w2) is False
+    with (
+        patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(9, 0)),
+        patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=(object(), object())),
+    ):
+        assert _use_quack_gather(fake_x, fake_w1, fake_w2) is False
+    with (
+        patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(10, 0)),
+        patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=None),
+    ):
+        assert _use_quack_gather(fake_x, fake_w1, fake_w2) is False
+
+
+def test_quack_run_role_reuses_1cta_plan_across_varying_shapes(monkeypatch):
+    monkeypatch.setattr("halo.kernels.sonic_moe._QUACK_PLAN_CACHE", {})
+    dispatches: list[tuple] = []
+    replays: list[tuple] = []
+    fake_plan = object()
+
+    def fake_dispatch(*args, **kwargs):
+        dispatches.append((args, kwargs))
+        return fake_plan
+
+    def fake_replay(*args, **kwargs):
+        replays.append((args, kwargs))
+
+    with patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=(fake_dispatch, fake_replay)):
+        a1 = torch.empty((16, 32), dtype=torch.bfloat16)
+        b = torch.empty((4, 64, 32), dtype=torch.bfloat16)
+        d1 = torch.empty((20, 64), dtype=torch.bfloat16)
+        cu = torch.tensor([0, 5, 10, 15, 20], dtype=torch.int32)
+        idx1 = torch.zeros(20, dtype=torch.int32)
+        _quack_run_role("fwd_w1", a1, b, d1, cu_seqlens_m=cu, a_idx=idx1)
+
+        a2 = torch.empty((29, 32), dtype=torch.bfloat16)
+        d2 = torch.empty((43, 64), dtype=torch.bfloat16)
+        idx2 = torch.zeros(43, dtype=torch.int32)
+        _quack_run_role("fwd_w1", a2, b, d2, cu_seqlens_m=cu, a_idx=idx2)
+
+    assert len(dispatches) == 1
+    assert len(replays) == 1
+    assert dispatches[0][0][5:9] == (_QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
+    assert replays[0][0][0] is fake_plan
 
 
 if __name__ == "__main__":

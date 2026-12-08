@@ -271,6 +271,38 @@ def test_peak_activation_memory_savings_gemma4_ep2():
     )
 
 
+def test_large_unbalanced_gemma4_ep2_65k_sorted():
+    """Large unbalanced DeepEP regime (n_sorted >= 65536 with empty, 1-token, and non-tile-multiple experts) runs
+    fwd+bwd cleanly without MMU faults and produces finite gradients with exact zeros on empty experts."""
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    experts, hidden, intermediate, top_k = 64, 2816, 704, 8
+    counts = tuple(0 if i in (0, 15, 63) else (1 if i in (1, 32) else 900 + (i * 97) % 600) for i in range(experts))
+    n_sorted = sum(counts)
+    assert n_sorted >= 65536
+    n_tokens = (n_sorted + top_k - 1) // top_k + 512
+    sorted_token_idx, offs, inv_map = _routing_from_counts(counts, n_tokens, top_k, seed=99)
+
+    gen = torch.Generator(device=device).manual_seed(99)
+    x = (torch.randn((n_tokens, hidden), generator=gen, device=device, dtype=dtype) * 0.25).requires_grad_(True)
+    w1 = (
+        torch.randn((experts, hidden, 2 * intermediate), generator=gen, device=device, dtype=dtype) * 0.02
+    ).requires_grad_(True)
+    w2 = (
+        torch.randn((experts, intermediate, hidden), generator=gen, device=device, dtype=dtype) * 0.02
+    ).requires_grad_(True)
+    s = torch.rand((n_sorted,), generator=gen, device=device, dtype=dtype, requires_grad=True)
+    grad = torch.randn((n_tokens, hidden), generator=gen, device=device, dtype=dtype)
+
+    out = sonic_moe_ffn(x, w1, w2, offs, sorted_token_idx, s, inv_map, GluCombine.gelu_tanh())
+    out.backward(grad)
+    torch.cuda.synchronize()
+    for t in (out, x.grad, w1.grad, w2.grad, s.grad):
+        assert t is not None and torch.isfinite(t).all()
+    for empty_idx in (0, 15, 63):
+        assert w1.grad[empty_idx].abs().max().item() == 0.0
+        assert w2.grad[empty_idx].abs().max().item() == 0.0
+
+
 @gpu_test_main(exact_world_size=1, prefix="sonic_moe", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -283,6 +315,7 @@ def run(ctx) -> dict:
     record_check(checks, "frozen_input_subsets", test_frozen_input_subsets)
     record_check(checks, "warmup_prevents_mid_step_triton_compiles", test_warmup_prevents_mid_step_triton_compiles)
     record_check(checks, "peak_activation_memory_savings_gemma4_ep2", test_peak_activation_memory_savings_gemma4_ep2)
+    record_check(checks, "large_unbalanced_gemma4_ep2_65k_sorted", test_large_unbalanced_gemma4_ep2_65k_sorted)
     return {"checks": checks}
 
 
