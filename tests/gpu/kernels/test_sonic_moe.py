@@ -4,12 +4,13 @@ zero mid-step Triton recompiles after warmup, and peak activation-memory savings
 """
 
 import torch
+import torch.nn.functional as F
 
 from halo.hardware import supports_grouped_mm
 from halo.kernels import sonic_moe
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
 from halo.kernels.sonic_moe import sonic_moe_ffn, warm_sonic_moe_kernels
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -185,25 +186,41 @@ def test_frozen_input_subsets():
 
 
 def test_warmup_prevents_mid_step_triton_compiles():
-    """After ``warm_sonic_moe_kernels``, varying dispatch sizes, DeepEP grad row strides and frozen weights must
-    trigger zero new Triton compilations."""
+    """After ``warm_sonic_moe_kernels``, varying dispatch sizes, DeepEP grad row strides and frozen expert weights
+    (attention-only LoRA: ``compute_h_weighted=False, compute_dz=True``) must trigger zero new Triton compilations
+    and zero new Quack plans."""
     kernel = sonic_moe._sonic_glu_bwd_grad_w_kernel
     combine = GluCombine.gelu_tanh()
     device = torch.device("cuda")
     kernel.device_caches.clear()
+    sonic_moe._quack_plan_cache.clear()
     warm_sonic_moe_kernels(4, 256, 128, 4, combine, device, torch.bfloat16)
     warm_count = len(kernel.device_caches[torch.cuda.current_device()][0])
     assert warm_count > 0
+    warm_plans = len(sonic_moe._quack_plan_cache)
 
-    w1 = torch.randn((4, 256, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
-    w2 = torch.randn((4, 128, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
-    for n_tokens, pad, req_s in ((7, 0, True), (19, 64, True), (65, 128, False), (3, 16, False)):
+    # (n_tokens, grad_pad, req_s, req_experts): req_experts=False freezes w1/w2, as in attention-only LoRA runs.
+    cases = (
+        (7, 0, True, True),
+        (19, 64, True, True),
+        (65, 128, False, True),
+        (3, 16, False, True),
+        (11, 0, False, False),
+        (23, 64, True, False),
+    )
+    for n_tokens, pad, req_s, req_experts in cases:
         sorted_token_idx, offs, inv_map = _routing_from_counts((n_tokens, 0, n_tokens, n_tokens), n_tokens, 4, seed=1)
         x = torch.randn((n_tokens, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
+        w1 = torch.randn((4, 256, 256), device=device, dtype=torch.bfloat16, requires_grad=req_experts)
+        w2 = torch.randn((4, 128, 256), device=device, dtype=torch.bfloat16, requires_grad=req_experts)
         s = torch.rand((sorted_token_idx.numel(),), device=device, dtype=torch.bfloat16, requires_grad=req_s)
         grad = torch.randn((n_tokens, 256 + pad), device=device, dtype=torch.bfloat16)[:, :256]
         sonic_moe_ffn(x, w1, w2, offs, sorted_token_idx, s, inv_map, combine).backward(grad)
+        assert x.grad is not None  # dz path ran even with frozen experts
+        if not req_experts:
+            assert w1.grad is None and w2.grad is None
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm_count, "mid-step recompile detected"
+    assert len(sonic_moe._quack_plan_cache) == warm_plans, "mid-step Quack plan build detected"
 
 
 def test_peak_activation_memory_savings_gemma4_ep2():
@@ -273,7 +290,8 @@ def test_peak_activation_memory_savings_gemma4_ep2():
 
 def test_large_unbalanced_gemma4_ep2_65k_sorted():
     """Large unbalanced DeepEP regime (n_sorted >= 65536 with empty, 1-token, and non-tile-multiple experts) runs
-    fwd+bwd cleanly without MMU faults and produces finite gradients with exact zeros on empty experts."""
+    fwd+bwd cleanly without MMU faults, produces gradients matching the ``F.grouped_mm`` reference (the average
+    expert crosses the large-gather tier threshold here), and exact zeros on empty experts."""
     device, dtype = torch.device("cuda"), torch.bfloat16
     experts, hidden, intermediate, top_k = 64, 2816, 704, 8
     counts = tuple(0 if i in (0, 15, 63) else (1 if i in (1, 32) else 900 + (i * 97) % 600) for i in range(experts))
@@ -301,6 +319,29 @@ def test_large_unbalanced_gemma4_ep2_65k_sorted():
     for empty_idx in (0, 15, 63):
         assert w1.grad[empty_idx].abs().max().item() == 0.0
         assert w2.grad[empty_idx].abs().max().item() == 0.0
+
+    # Accuracy vs the F.grouped_mm reference path: at ~65k sorted rows the average expert crosses
+    # _QUACK_LARGE_GATHER_THRESHOLD, so fwd_w1 runs the tier-2 (swizzle=1) Quack plan; a silent tier bug must
+    # fail here on values, not merely stay finite. Tolerance is the suite's bf16 frobenius bound vs fp64.
+    combine = GluCombine.gelu_tanh()
+    xr = x.detach().clone().requires_grad_(True)
+    w1r = w1.detach().clone().requires_grad_(True)
+    w2r = w2.detach().clone().requires_grad_(True)
+    sr = s.detach().clone().requires_grad_(True)
+    offs_i32 = offs.to(torch.int32)
+    z_ref = F.grouped_mm(xr.index_select(0, sorted_token_idx), w1r, offs=offs_i32)
+    y_ref = F.grouped_mm(combine.packed(z_ref), w2r, offs=offs_i32)
+    ref_out = gather_reduce_rows(y_ref, inv_map, sr)
+    ref_out.backward(grad)
+    for name, got, want in (
+        ("out", out, ref_out),
+        ("x.grad", x.grad, xr.grad),
+        ("w1.grad", w1.grad, w1r.grad),
+        ("w2.grad", w2.grad, w2r.grad),
+        ("s.grad", s.grad, sr.grad),
+    ):
+        err = fro_rel_err(got, want)
+        assert err < 2e-2, f"{name}: fro rel err {err:.4f} vs grouped_mm reference in the 65k tier-2 regime"
 
 
 @gpu_test_main(exact_world_size=1, prefix="sonic_moe", partial_state=False)
