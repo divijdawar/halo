@@ -24,15 +24,16 @@ preserving its constructor signature and class name.
 
 Upstream Liger 0.8 covers Llama, Qwen2/3, Qwen3 MoE, Qwen3.5/3.6, Mistral, Mixtral, Gemma 2/3/4, GLM-4
 (incl. 4V MoE), OLMo 2/3, GptOss, Qwen3-Next, DeepSeek-V3/V4 and VLM wrappers; `qwen3_moe`, `qwen3_5*`,
-`qwen3_next`, `gpt_oss` and `gemma4_text` are extended or corrected by a
+`qwen3_next` and `gpt_oss` are extended or corrected by a
 [delegating spec](#upstream-covered-families-the-toolkit-extends).
 
-Halo covers the families below. Upstream has none of them except DeepSeek-V4 and Muse Glimmer, whose entries Halo's
-specs replace outright, since upstream's appliers swap roles the specs leave eager. In the table a check mark is patched
+Halo covers the families below. Upstream has none of them except DeepSeek-V4, Gemma 4 and Muse Glimmer, whose entries Halo's
+specs replace outright, since upstream's appliers swap roles the specs leave eager or serve differently. In the table a check mark is patched
 and a dash is left unfused, with the reason.
 
 | Model | model_type | RMSNorm | GLU MLP | RoPE | CE | FLCE |
 |---|---|:--:|:--:|:--:|:--:|:--:|
+| Gemma 4 | `gemma4_text`, `gemma4` | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`, weightless norms included) | ✅ `Gemma4TextMLP` (always-on dense MLP beside the experts; survives EP) | — per-layer partial/proportional rotary | ✅ | ✅ **default** (softcapped FLCE on both `Gemma4ForCausalLM` and `Gemma4ForConditionalGeneration`) |
 | Mistral 4 | `mistral4` (a `mistral3` wrapper resolves through its text tower: `mistral4` here, `mistral` upstream) | ✅ | ✅ | — interleaved YARN; the llama-4 log scale follows it | ✅ | ✅ text-only checkpoints; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
 | Zaya | `zaya` | ✅ | — EP layer owns the experts | — partial rotary | ✅ | ✅ **default** |
 | DeepSeek-V4 | `deepseek_v4` | — no parity test covers the swap; the loaders cast the fp32-pinned weights to the run dtype, where the eager norm matches the kernel's output dtype | — clamped SwiGLU | — interleaved partial | ✅ | ✅ **default** |
@@ -105,8 +106,12 @@ application that still leaves `torch.nn.LayerNorm` rebound raises. No Halo spec 
 One fused head serves the roster. Every family declaring a fused loss installs the same forward
 (`halo/model_loading/liger/cross_entropy.py`), which applies the head transform the family's `HeadTransformSpec`
 declares ([Adding a Model](../models/adding-a-model.md#declare-the-head-transform)): a logit scale (Cohere's
-`logit_scale`) folds onto the hidden states. It refuses the shapes it cannot reproduce: a softcap or a vocabulary
-cut, an `lm_head` bias, and `output_router_logits` on a family whose head adds the router aux loss *after* the
+`logit_scale`) folds onto the hidden states. A final logit softcap such as Gemma 4's `final_logit_softcapping` routes
+CUDA forwards through `halo/kernels/chunked_linear_ce.py`—compacting ignored tokens, rebalancing across DP ranks via
+`fused_ce_dp_group` in `DistributedSFTTrainer.compute_loss`, deferring `dW`, and pre-warming inside
+`warm_attention_kernels`—and falls back to `fused_head_ce_sum` on CPU. It refuses the shapes it cannot reproduce:
+a vocabulary cut, an `lm_head` bias or wrapper (e.g. a PEFT tuner on `lm_head`), DFT `use_token_scaling` combined
+with softcapping, and `output_router_logits` on a family whose head adds the router aux loss *after* the
 projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`).
 A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps the cast on a forward with no labels, so
 a log-softmax over them runs in the dtype it does unfused.
@@ -119,10 +124,12 @@ reach the output as they do unfused.
 ### Fused loss under a multimodal wrapper
 
 A checkpoint whose `model_type` is a multimodal wrapper loads as its `*ForConditionalGeneration` class, whose own
-forward runs `lm_head` and the loss. The wrappers are `gemma4`, `lfm2_vl`, `cohere2_vision`, `mistral3` (every
-Mistral Small 3.x / 4 checkpoint) and `qwen4_exp`. The applier resolved through `text_config.model_type` patches the text tower's
-`*ForCausalLM`, which that model never instantiates. `nemotron_h_omni` does instantiate it, but calls it with no labels
-and scores the loss itself, so the fused path never runs there either.
+forward runs `lm_head` and the loss. The wrappers whose specs patch only their text tower are `lfm2_vl`,
+`cohere2_vision`, `mistral3` (every Mistral Small 3.x / 4 checkpoint) and `qwen4_exp`. The applier resolved through
+`text_config.model_type` patches the text tower's `*ForCausalLM`, which that model never instantiates.
+`nemotron_h_omni` does instantiate it, but calls it with no labels and scores the loss itself, so the fused path never
+runs there either. (`gemma4` is registered directly in its spec with `Gemma4ForConditionalGeneration` in `causal_lm`,
+so its wrapper head runs Halo's softcapped fused loss.)
 
 A fused loss there would report as applied while the logits plane materializes anyway, and trade away the
 CE kernel that does reach the decoder. The dispatch therefore forces `fused_linear_cross_entropy` off
@@ -144,7 +151,7 @@ sites, warning on a request, and `cross_entropy` serves the loss.
 
 ### Upstream-covered families the toolkit extends
 
-Qwen3 MoE, Qwen3.5 / 3.6, Qwen3-Next, GptOss and Gemma 4 resolve to a Halo applier that delegates: upstream
+Qwen3 MoE, Qwen3.5 / 3.6, Qwen3-Next and GptOss resolve to a Halo applier that delegates: upstream
 Liger's applier runs first with every flag it declares, and the spec adds the roles it leaves eager, or takes
 over (`upstream_off`) a role upstream gets wrong for the family.
 
@@ -155,7 +162,6 @@ over (`upstream_off`) a role upstream gets wrong for the family.
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | Qwen3-Next | `qwen3_next` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: dense + shared-expert `Qwen3NextMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | GptOss | `gpt_oss` | RoPE, FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm |
-| Gemma 4 | `gemma4_text` (the `gemma4` wrapper resolves here) | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
 
 `delegates_to_upstream` makes that a build-time contract: the upstream applier is looked up in liger-kernel's
 own registry (a family it stops covering fails at import), the delegating applier re-exports upstream's exact

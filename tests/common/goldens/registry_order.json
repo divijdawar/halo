@@ -666,7 +666,8 @@
   },
   {
    "model_types": [
-    "gemma4_text"
+    "gemma4_text",
+    "gemma4"
    ],
    "modeling_module": "transformers.models.gemma4.modeling_gemma4",
    "rms_norm": [
@@ -679,17 +680,17 @@
    "glu_mlp": [
     "Gemma4TextMLP"
    ],
-   "causal_lm": [],
+   "causal_lm": [
+    "Gemma4ForCausalLM",
+    "Gemma4ForConditionalGeneration"
+   ],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": false,
+   "flce_default": true,
    "remote_classes": [],
-   "delegates_to_upstream": true,
-   "upstream_off": [
-    "geglu",
-    "rms_norm"
-   ]
+   "delegates_to_upstream": false,
+   "upstream_off": []
   },
   {
    "model_types": [

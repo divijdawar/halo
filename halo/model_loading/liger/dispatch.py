@@ -384,9 +384,11 @@ def _run_resolved_applier(
 
     # The scoped CE patch serves an upstream applier's CE; a toolkit applier withholds the flag itself.
     call_config = dict(filtered_config)
-    if upstream and call_config.get("cross_entropy"):
-        call_config["cross_entropy"] = False
-        patch_loss_utils_cross_entropy()
+    if upstream:
+        ensure_folded_output_classes()
+        if call_config.get("cross_entropy"):
+            call_config["cross_entropy"] = False
+            patch_loss_utils_cross_entropy()
 
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")

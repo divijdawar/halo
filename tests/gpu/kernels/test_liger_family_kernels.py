@@ -12,7 +12,7 @@ import time
 
 import torch
 from liger_kernel.transformers.swiglu import LigerExperts
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, Gemma4Config, Gemma4ForConditionalGeneration
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
@@ -23,6 +23,8 @@ from tests.common.harness import gpu_test_main, record_check
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
+    TINY_GEMMA4_MOE_CONFIG,
+    TINY_GEMMA4_VISION_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
     TINY_QWEN35_MOE_CONFIG,
@@ -58,10 +60,12 @@ GRAD_COS_MIN = 0.99
 
 NATIVE_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.modeling_module]
 
-# Buildable from a tiny config in this repo. Cohere2 MoE carries a `logit_scale`; GLM-4.7-Flash's and Nemotron-H's FLCE
-# defaults are what production relies on for long-context runs.
+# Buildable from a tiny config in this repo. Cohere2 MoE carries a `logit_scale`; Gemma 4 carries
+# `final_logit_softcapping=30.0`; GLM-4.7-Flash's, Nemotron-H's and Gemma 4's FLCE defaults are what production relies
+# on for long-context runs.
 FUSED_HEAD_FAMILIES = {
     "cohere2_moe": TINY_COHERE2_MOE_CONFIG,
+    "gemma4_text": TINY_GEMMA4_MOE_CONFIG,
     "glm4_moe_lite": TINY_GLM4_MOE_LITE_CONFIG,
     "nemotron_h": TINY_NEMOTRON_H_CONFIG,
 }
@@ -415,6 +419,53 @@ def _check_fused_head(model_type, tiny_config, device) -> None:
     assert worst_cos > GRAD_COS_MIN, f"{model_type} gradient {worst_name} diverged (cos={worst_cos:.5f})"
 
 
+def _check_fused_gemma4_wrapper(device) -> None:
+    """``Gemma4ForConditionalGeneration`` trains through Halo's softcapped FLCE with ``ignore_index=-100``,
+    ``num_items_in_batch`` normalization, and ``token_accuracy`` matching the unfused wrapper."""
+    text_cfg = {**TINY_GEMMA4_MOE_CONFIG, "final_logit_softcapping": 30.0, "attn_implementation": "eager"}
+    config = Gemma4Config(text_config=text_cfg, vision_config=dict(TINY_GEMMA4_VISION_CONFIG), audio_config=None)
+    torch.manual_seed(SEED)
+    reference = Gemma4ForConditionalGeneration(config).to(device=device, dtype=torch.bfloat16)
+    reference.train()
+
+    input_ids = torch.randint(0, text_cfg["vocab_size"], (BATCH, SEQ), device=device)
+    labels = input_ids.clone()
+    labels[:, : SEQ // 4] = -100
+    num_items = (labels[:, 1:] != -100).sum() * 2
+
+    reference_output = reference(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+    reference_output.loss.backward()
+    reference_grads = {name: p.grad.detach().clone() for name, p in reference.named_parameters() if p.grad is not None}
+
+    applier = liger_applier("gemma4")
+    applier(**_flags(applier, fused_linear_cross_entropy=True))
+
+    torch.manual_seed(SEED)
+    fused = Gemma4ForConditionalGeneration(config).to(device=device, dtype=torch.bfloat16)
+    fused.load_state_dict(reference.state_dict())
+    fused.train()
+    fused_output = fused(input_ids=input_ids, labels=labels, num_items_in_batch=num_items, return_token_accuracy=True)
+    assert fused_output.logits is None, "the fused wrapper head must not materialize the logits plane"
+    assert fused_output.token_accuracy is not None, "return_token_accuracy=True returned None"
+    fused_output.loss.backward()
+
+    delta = abs(fused_output.loss.item() - reference_output.loss.item())
+    log(f"  gemma4 wrapper: loss {reference_output.loss.item():.6f} vs {fused_output.loss.item():.6f} (Δ{delta:.2e})")
+    assert delta < LOSS_ATOL, f"gemma4 wrapper fused loss differs by {delta:.3e}"
+
+    fused_grads = {name: p.grad for name, p in fused.named_parameters() if p.grad is not None}
+    assert fused_grads.keys() == reference_grads.keys(), (
+        f"gemma4 wrapper gradient coverage differs: only in reference "
+        f"{sorted(reference_grads.keys() - fused_grads.keys())}, "
+        f"only fused {sorted(fused_grads.keys() - reference_grads.keys())}"
+    )
+    cosines = {name: cos_sim(grad, reference_grads[name], label=name) for name, grad in fused_grads.items()}
+    worst_name = min(cosines, key=cosines.get)
+    worst_cos = cosines[worst_name]
+    log(f"  gemma4 wrapper: worst gradient cosine {worst_cos:.5f} at {worst_name} over {len(cosines)} tensors")
+    assert worst_cos > GRAD_COS_MIN, f"gemma4 wrapper gradient {worst_name} diverged (cos={worst_cos:.5f})"
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -432,6 +483,7 @@ def run(ctx) -> dict:
                 model_type, tiny_config, ctx.device
             ),
         )
+    record_check(checks, "fused_head[gemma4_wrapper]", lambda: _check_fused_gemma4_wrapper(ctx.device))
 
     log("\n--- RMSNorm ---")
     for spec in NATIVE_SPECS:

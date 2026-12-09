@@ -15,10 +15,12 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import current_device
+from halo.kernels.chunked_linear_ce import warm_chunked_linear_ce_kernels
 from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model
+from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
 from halo.model_loading.parallel.keyed_init import build_keyed_model
@@ -29,7 +31,9 @@ from halo.models.attention.masked_matmul import warm_masked_matmul_kernels
 from halo.models.attention.sdpa_flex_sliding import warm_flex_sliding_kernels
 from halo.models.attention.tree import warm_tree_kernels
 from halo.models.attention.tree_plan import FullAttentionForm
+from halo.models.head_transform import resolve_head_transform_spec
 from halo.models.introspection.config_access import set_config_field_run_scoped
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.load_coordination import joined_node_load
 from halo.runtime.ranks import get_global_world_size
@@ -193,16 +197,41 @@ def _warm_frozen_bank_kernels(model: torch.nn.Module) -> None:
     warm_fused_dequant_kernels(bank for _name, layer in named_ep_layers(model) for bank in layer.frozen_expert_banks())
 
 
+def _warm_chunked_linear_ce_kernels(model: torch.nn.Module, *, dtype: torch.dtype) -> None:
+    """Pre-compile Triton/FP8/quack kernels for softcapped fused linear CE before step-1 collectives. Rank-local."""
+    if not torch.cuda.is_available():
+        return
+    base = base_transformers_model(model)
+    config = getattr(base, "config", None)
+    if config is None or not fused_loss_applied(config):
+        return
+    head = base.get_output_embeddings() if hasattr(base, "get_output_embeddings") else getattr(base, "lm_head", None)
+    if (
+        not isinstance(head, torch.nn.Linear)
+        or type(head).forward is not torch.nn.Linear.forward
+        or head.bias is not None
+    ):
+        return
+    transform = resolve_head_transform_spec(type(base)).transform(config)
+    if transform.softcap is None or transform.vocab_size is not None:
+        return
+    vocab_size, hidden_size = head.weight.shape
+    warm_chunked_linear_ce_kernels(
+        vocab_size, hidden_size, dtype=dtype, device=current_device(), softcap=transform.softcap
+    )
+
+
 def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> None:
-    """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels and the fused dequant of frozen expert
-    banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; any other failure reaches the
-    join and raises on every rank."""
+    """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels, fused dequant of frozen expert banks,
+    and softcapped chunked linear CE kernels, joined. A failed FA4 warm-up only warns, and that rank compiles at first
+    use; any other failure reaches the join and raises on every rank."""
     _warm_then_join(
         partial(warm_fa4_kernels, model, dtype=dtype),
         partial(warm_flex_sliding_kernels, model, dtype=dtype),
         partial(warm_inkling2_relative_flex_kernels, model, dtype=dtype),
         partial(warm_masked_matmul_kernels, model, dtype=dtype),
         partial(_warm_frozen_bank_kernels, model),
+        partial(_warm_chunked_linear_ce_kernels, model, dtype=dtype),
     )
 
 

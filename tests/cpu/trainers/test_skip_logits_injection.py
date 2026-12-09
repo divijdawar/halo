@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from transformers import Trainer
 
@@ -114,6 +115,53 @@ def test_toolkit_lce_forward_skip_logits_requires_labels():
     except ValueError:
         return
     raise AssertionError("skip_logits=True without labels must raise ValueError")
+
+
+def _make_dp_trainer(
+    *,
+    training: bool = True,
+    use_liger_kernel: bool = True,
+    average_tokens_across_devices: bool = True,
+    tp_size: int = 1,
+    cp_size: int = 1,
+    pp_size: int = 1,
+):
+    trainer = object.__new__(DistributedSFTTrainer)
+    trainer.model = FlcePatchedModel().train(training)
+    trainer.args = SimpleNamespace(
+        use_liger_kernel=use_liger_kernel,
+        average_tokens_across_devices=average_tokens_across_devices,
+    )
+    trainer.parallelism_config = SimpleNamespace(tp_size=tp_size, cp_size=cp_size, pp_size=pp_size)
+    return trainer
+
+
+def test_fused_ce_dp_group_eligible_for_dp_ep_training(monkeypatch):
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    trainer = _make_dp_trainer()
+    assert trainer._fused_ce_dp_group(num_items_in_batch=torch.tensor(128)) is dist.group.WORLD
+
+
+@pytest.mark.parametrize(
+    "overrides,num_items,dist_init,world_size",
+    [
+        ({"training": False}, torch.tensor(128), True, 2),
+        ({"use_liger_kernel": False}, torch.tensor(128), True, 2),
+        ({"average_tokens_across_devices": False}, torch.tensor(128), True, 2),
+        ({}, None, True, 2),
+        ({"tp_size": 2}, torch.tensor(128), True, 2),
+        ({"cp_size": 2}, torch.tensor(128), True, 2),
+        ({"pp_size": 2}, torch.tensor(128), True, 2),
+        ({}, torch.tensor(128), False, 2),
+        ({}, torch.tensor(128), True, 1),
+    ],
+)
+def test_fused_ce_dp_group_disabled_when_ineligible(monkeypatch, overrides, num_items, dist_init, world_size):
+    monkeypatch.setattr(dist, "is_initialized", lambda: dist_init)
+    monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
+    trainer = _make_dp_trainer(**overrides)
+    assert trainer._fused_ce_dp_group(num_items_in_batch=num_items) is None
 
 
 if __name__ == "__main__":

@@ -8,12 +8,14 @@ from typing import ClassVar
 
 import datasets
 import torch
+import torch.distributed as dist
 from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.cross_entropy import fused_ce_dp_group
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -167,7 +169,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+            with (
+                expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]),
+                fused_ce_dp_group(self._fused_ce_dp_group(num_items_in_batch)),
+            ):
                 loss, outputs = Trainer.compute_loss(
                     self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
                 )
@@ -177,6 +182,27 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
         return (loss, outputs) if return_outputs else loss
+
+    def _fused_ce_dp_group(self, num_items_in_batch) -> dist.ProcessGroup | None:
+        """DP process group eligible for cross-rank supervised-token rebalancing in softcapped fused linear CE.
+
+        Safe only when every rank in ``WORLD`` shares identical ``lm_head.weight``, averages ``dW`` over ``WORLD``,
+        and applies the same upstream ``1 / num_items_in_batch`` scale (training, ``average_tokens_across_devices``,
+        no TP/CP/PP)."""
+        config = self.parallelism_config
+        if (
+            not self.model.training
+            or not self.args.use_liger_kernel
+            or not self.args.average_tokens_across_devices
+            or num_items_in_batch is None
+            or config.tp_size > 1
+            or config.cp_size > 1
+            or config.pp_size > 1
+            or not dist.is_initialized()
+            or dist.get_world_size() <= 1
+        ):
+            return None
+        return dist.group.WORLD
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
