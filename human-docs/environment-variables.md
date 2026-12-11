@@ -85,6 +85,7 @@ the default.
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
   - `HALO_SONIC_MOE=0`: the SonicMoE memory-efficient expert FFN kernels.
+  - `HALO_CHUNKED_LINEAR_CE=0`: the chunked softcapped linear-CE kernel (falls back to Liger FLCE).
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back

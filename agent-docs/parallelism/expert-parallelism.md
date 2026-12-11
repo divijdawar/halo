@@ -415,7 +415,10 @@ smaller with few, and the loop is never faster in the measured grid. Keep the de
 The expert GLU combine (SiLU, tanh-GELU, and the clamped SwiGLUs of GptOss, DeepSeek-V4, GLM-5 Next
 and Step-3.7) runs as a fused Triton kernel on every expert path (`halo/kernels/fused_glu.py`;
 `HALO_FUSED_GLU=0` forces the eager form). Liger is the default; `torch.compile` adds nothing
-measurable on top of it on EP MoE ([torch.compile](../optimization/torch-compile.md)).
+measurable on top of it on EP MoE ([torch.compile](../optimization/torch-compile.md)). On fused-GLU layers without
+expert LoRA, lowp or a family FFN override, the grouped expert compute instead runs the memory-efficient SonicMoE
+adjoint ([SonicMoE FFN](../optimization/grouped-gemm.md#sonicmoe-memory-efficient-ffn); `HALO_SONIC_MOE=0` forces
+the separate path above).
 
 Whichever kernel a family resolves, a layer with a real dispatch group (`ep_size > 1`) traces it on
 its first forward, before that forward's dispatch (`_warm_expert_kernels`): one grad-enabled

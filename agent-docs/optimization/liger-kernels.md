@@ -108,8 +108,8 @@ One fused head serves the roster. Every family declaring a fused loss installs t
 declares ([Adding a Model](../models/adding-a-model.md#declare-the-head-transform)): a logit scale (Cohere's
 `logit_scale`) folds onto the hidden states. A final logit softcap such as Gemma 4's `final_logit_softcapping` routes
 CUDA forwards through `halo/kernels/chunked_linear_ce.py`—compacting ignored tokens, rebalancing across DP ranks via
-`fused_ce_dp_group` in `DistributedSFTTrainer.compute_loss`, deferring `dW`, and pre-warming inside
-`warm_attention_kernels`—and falls back to `fused_head_ce_sum` on CPU. It refuses the shapes it cannot reproduce:
+`fused_ce_row_rebalancer` (`halo/trainers/fused_ce_rebalance.py`) in `DistributedSFTTrainer.compute_loss`, deferring `dW`,
+and pre-warming inside `warm_attention_kernels`—and falls back to `fused_head_ce_sum` on CPU or when `HALO_CHUNKED_LINEAR_CE=0`. It refuses the shapes it cannot reproduce:
 a vocabulary cut, an `lm_head` bias or wrapper (e.g. a PEFT tuner on `lm_head`), DFT `use_token_scaling` combined
 with softcapping, and `output_router_logits` on a family whose head adds the router aux loss *after* the
 projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`).
