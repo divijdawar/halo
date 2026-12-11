@@ -15,7 +15,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import current_device
-from halo.kernels.chunked_linear_ce import warm_chunked_linear_ce_kernels
+from halo.kernels.chunked_linear_ce import chunked_linear_ce_enabled, warm_chunked_linear_ce_kernels
 from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
@@ -198,8 +198,8 @@ def _warm_frozen_bank_kernels(model: torch.nn.Module) -> None:
 
 
 def _warm_chunked_linear_ce_kernels(model: torch.nn.Module, *, dtype: torch.dtype) -> None:
-    """Pre-compile Triton/FP8/quack kernels for softcapped fused linear CE before step-1 collectives. Rank-local."""
-    if not torch.cuda.is_available():
+    """Pre-compile Triton/quack kernels for softcapped fused linear CE before step-1 collectives. Rank-local."""
+    if not torch.cuda.is_available() or not chunked_linear_ce_enabled():
         return
     base = base_transformers_model(model)
     config = getattr(base, "config", None)

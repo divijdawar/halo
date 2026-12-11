@@ -15,7 +15,6 @@ from halo.kernels.chunked_linear_ce import (
     _can_use_quack_dw,
     _ce_launch_config,
     _chunked_linear_ce_fwd,
-    _compute_rebalance_splits,
     _dw_gemm_finalize,
     _pad_rows_to_align,
     _plan_chunks,
@@ -23,8 +22,7 @@ from halo.kernels.chunked_linear_ce import (
     _run_compacted_and_balanced_fwd,
     chunked_linear_cross_entropy,
 )
-
-pytestmark = pytest.mark.cpu
+from halo.trainers.fused_ce_rebalance import compute_rebalance_splits
 
 
 def _cpu_inplace_softcap_ce(
@@ -122,7 +120,7 @@ def test_plan_chunks_absorbs_small_tails_and_syncs_across_ranks():
 
 def test_compute_rebalance_splits_conserves_rows_and_inverts():
     for counts in ([1433, 2662], [0, 100], [100, 0, 50, 210], [512, 512]):
-        matrix, targets = _compute_rebalance_splits(counts)
+        matrix, targets = compute_rebalance_splits(counts)
         world = len(counts)
         assert sum(targets) == sum(counts)
         assert max(targets) - min(targets) <= 1
@@ -175,7 +173,7 @@ def test_compacted_fwd_matches_uncompacted_on_cpu(ignore_pattern):
             need_dw=True,
             return_predicted_tokens=True,
             compact_ignored=True,
-            dp_group=None,
+            row_rebalancer=None,
             use_quack=False,
             tuned=False,
         )

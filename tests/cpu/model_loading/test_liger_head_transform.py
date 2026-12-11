@@ -216,23 +216,23 @@ def test_nemotrons_unfused_logits_stay_in_the_dtype_its_head_returns(monkeypatch
     assert uncast.logits.dtype == torch.bfloat16, "the cast is not what keeps them in fp32"
 
 
-def test_fused_ce_dp_group_scopes_and_restores_on_exception():
+def test_fused_ce_row_rebalancer_scopes_and_restores_on_exception():
     sentinel_outer = object()
     sentinel_inner = object()
-    assert cross_entropy._current_fused_ce_dp_group() is None
-    with cross_entropy.fused_ce_dp_group(sentinel_outer):
-        assert cross_entropy._current_fused_ce_dp_group() is sentinel_outer
+    assert cross_entropy._current_fused_ce_row_rebalancer() is None
+    with cross_entropy.fused_ce_row_rebalancer(sentinel_outer):
+        assert cross_entropy._current_fused_ce_row_rebalancer() is sentinel_outer
         with pytest.raises(RuntimeError, match="boom"):
-            with cross_entropy.fused_ce_dp_group(sentinel_inner):
-                assert cross_entropy._current_fused_ce_dp_group() is sentinel_inner
+            with cross_entropy.fused_ce_row_rebalancer(sentinel_inner):
+                assert cross_entropy._current_fused_ce_row_rebalancer() is sentinel_inner
                 raise RuntimeError("boom")
-        assert cross_entropy._current_fused_ce_dp_group() is sentinel_outer
-    assert cross_entropy._current_fused_ce_dp_group() is None
+        assert cross_entropy._current_fused_ce_row_rebalancer() is sentinel_outer
+    assert cross_entropy._current_fused_ce_row_rebalancer() is None
 
 
 def test_softcapped_cuda_dispatches_to_chunked_linear_ce(monkeypatch):
     """On CUDA, softcapped FLCE routes directly to ``chunked_linear_cross_entropy`` with ``num_items_in_batch``,
-    ``softcap``, ``compact_ignored=True``, and the scoped ``dp_group``."""
+    ``softcap``, ``compact_ignored=True``, and the scoped ``row_rebalancer``."""
     softcap = 30.0
     text_cfg = {**TINY_GEMMA4_MOE_CONFIG, "final_logit_softcapping": softcap, "attn_implementation": "eager"}
     torch.manual_seed(0)
@@ -270,11 +270,11 @@ def test_softcapped_cuda_dispatches_to_chunked_linear_ce(monkeypatch):
     labels = input_ids.clone()
     labels[:, :3] = -100
     num_items = (labels[:, 1:] != -100).sum() * 2
-    fake_dp_group = object()
+    fake_rebalancer = object()
 
     with torch.no_grad():
         native = type(model).forward(model, input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
-        with cross_entropy.fused_ce_dp_group(fake_dp_group):
+        with cross_entropy.fused_ce_row_rebalancer(fake_rebalancer):
             fused = model(
                 input_ids=input_ids,
                 labels=labels,
@@ -287,7 +287,7 @@ def test_softcapped_cuda_dispatches_to_chunked_linear_ce(monkeypatch):
     assert captured["softcap"] == softcap
     assert captured["num_items_in_batch"] is num_items
     assert captured["compact_ignored"] is True
-    assert captured["dp_group"] is fake_dp_group
+    assert captured["row_rebalancer"] is fake_rebalancer
     assert captured["return_predicted_tokens"] is True
     torch.testing.assert_close(fused.loss, native.loss)
 

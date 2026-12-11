@@ -14,6 +14,8 @@ _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
 _RmsNormKernel = Literal["liger", "native"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
+_GluFlag = Literal["swiglu", "geglu"]
+_GLU_FLAGS = get_args(_GluFlag)
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,8 @@ class LigerFamilySpec:
     # MLP classes whose forward is exactly `down(act(gate(x)) * up(x))` over `gate_proj`/`up_proj`/
     # `down_proj`. A clamped, scaled or differently-named GLU must not be listed.
     glu_mlp: tuple[str, ...] = ()
+    # Liger config flag spelling for `glu_mlp`: "swiglu" for SiLU families, "geglu" for tanh-GeGLU families (Gemma 4).
+    glu_flag: _GluFlag = "swiglu"
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
@@ -90,6 +94,10 @@ class LigerFamilySpec:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_kernel={self.rms_norm_kernel!r}; "
                 f"expected one of {_RMS_NORM_KERNELS}"
+            )
+        if self.glu_flag not in _GLU_FLAGS:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets glu_flag={self.glu_flag!r}; expected one of {_GLU_FLAGS}"
             )
         if self.rms_norm_kernel == "native" and self.rms_norm_offset:
             raise ValueError(
@@ -268,6 +276,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
+        glu_flag="geglu",
         causal_lm=("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"),
         flce_default=True,
     ),

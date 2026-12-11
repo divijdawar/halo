@@ -1,32 +1,7 @@
-"""Chunked linear projection + in-place softcapped cross-entropy kernel.
+"""Chunked linear projection + in-place softcapped cross-entropy for large-vocabulary causal LMs.
 
-Designed for large-vocabulary causal LMs (such as Gemma 4's ``V=262,144``, ``H=2,816``, ``softcap=30.0``) where:
-- Unfused ``lm_head + softcap + CE`` materializes multiple ``[N, V]`` planes (~11 GiB at 4k, ~85 GiB at 32k) and
-  spends >50% of head time on elementwise HBM round-trips.
-- Stock Liger FLCE sizes chunks by ``ceil(V / H) = 94``, forcing 64 tiny chunks per step and thrashing HBM with
-  hundreds of GB of repeated ``weight`` and fp32 ``dweight`` reads/writes (~100 ms floor on B200).
-
-Optimizations combined in this kernel:
-1. **Zero-``nonzero`` fused Triton compaction & scatter:** drops ``target == ignore_index`` rows (e.g. ~50% prompt
-   tokens under ``train_on_completions_only: true``) before the ``lm_head`` GEMM using a single ``cumsum`` (whose
-   last element supplies ``n_valid`` with no ``sum()`` reduction) + fused Triton gather/scatter kernels.
-2. **Distributed DP token load balancing (optional ``dp_group``):** exchanges supervised counts in a single
-   ``all_gather_into_tensor``, greedily rebalances asymmetric ranks over NVLink via synchronous default-stream
-   ``all_to_all_single`` (packing ``loss``+``pred`` into one collective), enforces identical ``num_chunks`` across all
-   ranks (eliminating cross-rank desync stalls), and lets FSDP2's ``reduce_scatter`` sum the algebraically invariant
-   ``dW`` contributions.
-3. **Exact-1-hot + absorbed-scale Blackwell FP8 backward (SM90+/SM100, auto when ``M >= 2048``):**
-   - Forward ``lm_head`` GEMM and FP32 softcap CE stay 100% pure BF16/FP32 so loss, logits, and argmax are unchanged.
-   - Decomposes ``dL/dz = (p - 1_y) * s' = P - 1_y * s'_y`` into a smooth non-negative ``P = p * s'`` term plus an
-     exact BF16 1-hot term (avoiding the 40x accuracy drop of naive FP8 on the ``-1`` target spike; achieves
-     ``cos >= 0.99999`` on both high-entropy init and peaked/mixed-entropy distributions).
-   - Emits row-scaled ``P_fp8`` (1 B/elem) directly in CE Pass 2 using Pass 1's ``max_p = exp2(m2 - lse2)`` (zero
-     extra pass, releasing the BF16 logits buffer immediately), computes ``dx`` via rowwise ``torch._scaled_mm``
-     (~2,700 TFLOPS) + in-place Triton 1-hot subtraction, and absorbs ``scale_p * dloss`` into ``x`` so ``dW`` runs
-     as tensorwise ``torch._scaled_mm`` (~4,390 TFLOPS on B200) with zero re-quantization of ``P``.
-4. **Software-pipelined Blackwell Triton softcap CE kernel:** ``BLOCK_V=4096``, ``num_warps=8``, ``num_stages=3``
-   (5.45 TB/s on B200), single-instruction PTX ``tanh.approx.f32``, hardware ``exp2``/``log2`` softmax, mask-free
-   ``EVEN_V`` path with ``evict_first`` cache hints, guarded ``argmax``, and pure-BF16 + ``quack`` multi-chunk fallback.
+Chunks over rows with ignored-target compaction and a deferred last-chunk ``dW``, so no ``[N, V]`` logits plane
+is materialized. The backward is pure BF16/FP32 unless ``fp8_bwd=True`` is passed explicitly.
 """
 
 from __future__ import annotations
@@ -36,20 +11,22 @@ import logging
 from typing import Literal
 
 import torch
-import torch.distributed as dist
 from torch import Tensor
 from torch.amp import custom_bwd, custom_fwd
 
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
     _HAS_TRITON = True
 except ImportError:  # pragma: no cover - CPU-only host without triton
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
+    _libdevice_tanh = None  # type: ignore[assignment]
     _HAS_TRITON = False
 
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 logger = logging.getLogger(__name__)
@@ -70,14 +47,16 @@ _FP8_BWD_MIN_M = 1024
 _MAX_CE_BLOCK_V = 4096
 _CE_NUM_STAGES = 3
 
-# Minimum per-rank supervised-token skew before triggering cross-rank NVLink rebalancing.
-_MIN_BALANCE_SKEW = 64
-
 # cuBLASLt SM100 NN dx GEMM ([M, V] @ [V, H]) hits a 2.38-wave quantization cliff near M=4096 for large vocab.
 _DX_WAVE_CLIFF_MIN_M = 3584
 _DX_WAVE_CLIFF_MAX_M = 4608
 _DX_WAVE_CLIFF_SLAB = 1024
 _DX_WAVE_CLIFF_MIN_V = 65536
+
+
+def chunked_linear_ce_enabled() -> bool:
+    """Whether the chunked softcap CE kernel is enabled (``HALO_CHUNKED_LINEAR_CE``, default on)."""
+    return env_flag("HALO_CHUNKED_LINEAR_CE", True)
 
 
 def _ce_launch_config(n_cols: int) -> tuple[int, int]:
@@ -131,22 +110,16 @@ def _supports_fp8_bwd(
     if fp8_bwd is None and n_rows < _FP8_BWD_MIN_M:
         return False
     major, _ = torch.cuda.get_device_capability(device)
-    return major >= 9
+    # SM100+ only: Hopper's fast accumulation over K = vocab (262k) loses too much precision.
+    return major >= 10
 
 
 if _HAS_TRITON:
 
     @triton.jit
     def _fast_tanh(x):
-        """Single-instruction hardware MUFU ``tanh.approx.f32`` (~2e-6 error, 2000x finer than BF16)."""
-        return tl.inline_asm_elementwise(
-            "tanh.approx.f32 $0, $1;",
-            constraints="=f,f",
-            args=[x],
-            dtype=tl.float32,
-            is_pure=True,
-            pack=1,
-        )
+        """IEEE-exact fp32 ``tanh`` via ``libdevice.tanh`` (matches ``fused_glu`` and eager ``torch.tanh``)."""
+        return _libdevice_tanh(x)
 
     @triton.jit
     def _inplace_softcap_ce_kernel(
@@ -191,12 +164,7 @@ if _HAS_TRITON:
 
         # Target logit read once before streaming, matching the exact fp32 value used in softmax.
         z_y = tl.load(row_ptr + y).to(tl.float32)
-        if HAS_SOFTCAP:
-            t_y = _fast_tanh(z_y * inv_softcap)
-            s_y = t_y * softcap
-        else:
-            t_y = 0.0
-            s_y = z_y
+        s_y = _fast_tanh(z_y * inv_softcap) * softcap if HAS_SOFTCAP else z_y
 
         # Pass 1: software-pipelined online softmax in base-2 (hardware EX2 + tanh.approx) + guarded argmax.
         m2 = tl.full((), float("-inf"), dtype=tl.float32)
@@ -235,7 +203,8 @@ if _HAS_TRITON:
         if RETURN_PREDICTED:
             tl.store(predicted_ptr + row_idx, best_idx)
 
-        # Pass 2 (training only): overwrite logits in-place with p * ds/dz, then apply the single -1 fixup at col y.
+        # Pass 2 (training only): overwrite logits in-place with (p - 1_y) * ds/dz in a single pass (no post-loop
+        # barrier or second write to col y).
         if COMPUTE_GRAD:
             for col_start in tl.range(0, n_cols, BLOCK_V, num_stages=STAGES):
                 cols = col_start + tl.arange(0, BLOCK_V)
@@ -248,7 +217,8 @@ if _HAS_TRITON:
                     else:
                         s2 = z * log2e
                         ds_dz = 1.0
-                    d_z = tl.math.exp2(s2 - lse2) * ds_dz
+                    p = tl.math.exp2(s2 - lse2)
+                    d_z = tl.where(cols == y, p - 1.0, p) * ds_dz
                     tl.store(row_ptr + cols, d_z.to(row_ptr.dtype.element_ty), eviction_policy="evict_first")
                 else:
                     mask = cols < n_cols
@@ -260,15 +230,11 @@ if _HAS_TRITON:
                     else:
                         s2 = z * log2e
                         ds_dz = 1.0
-                    d_z = tl.math.exp2(s2 - lse2) * ds_dz
+                    p = tl.math.exp2(s2 - lse2)
+                    d_z = tl.where(cols == y, p - 1.0, p) * ds_dz
                     tl.store(
                         row_ptr + cols, d_z.to(row_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
                     )
-
-            tl.debug_barrier()
-            p_y = tl.math.exp2(s_y * log2e - lse2)
-            ds_dz_y = tl.fma(-t_y, t_y, 1.0) if HAS_SOFTCAP else 1.0
-            tl.store(row_ptr + y, ((p_y - 1.0) * ds_dz_y).to(row_ptr.dtype.element_ty))
 
     @triton.jit
     def _ce_emit_fp8_kernel(
@@ -956,42 +922,6 @@ def _dw_gemm_finalize(
     return dw_fp32 if dw_fp32.dtype == weight_dtype else dw_fp32.to(weight_dtype)
 
 
-def _compute_rebalance_splits(counts: list[int]) -> tuple[list[list[int]], list[int]]:
-    """Deterministic greedy plan mapping ``counts[src]`` supervised rows to balanced ``target_counts[dst]``.
-
-    Returns ``(matrix, target_counts)`` where ``matrix[src][dst]`` is the number of rows rank ``src`` sends to rank
-    ``dst``. Each rank keeps as many of its own rows as possible; only surplus rows move over NVLink.
-    """
-    world = len(counts)
-    total = sum(counts)
-    base, rem = divmod(total, world)
-    targets = [base + (1 if r < rem else 0) for r in range(world)]
-    matrix = [[0] * world for _ in range(world)]
-
-    deficits: list[int] = []
-    surpluses: list[int] = []
-    for r in range(world):
-        keep = min(counts[r], targets[r])
-        matrix[r][r] = keep
-        surpluses.append(counts[r] - keep)
-        deficits.append(targets[r] - keep)
-
-    src = 0
-    dst = 0
-    while src < world and dst < world:
-        if surpluses[src] == 0:
-            src += 1
-            continue
-        if deficits[dst] == 0:
-            dst += 1
-            continue
-        move = min(surpluses[src], deficits[dst])
-        matrix[src][dst] += move
-        surpluses[src] -= move
-        deficits[dst] -= move
-    return matrix, targets
-
-
 def _pad_rows_to_align(
     x: Tensor, targets: Tensor, ignore_index: int, align: int = _QUACK_ALIGN
 ) -> tuple[Tensor, Tensor, int]:
@@ -1187,7 +1117,7 @@ def _run_compacted_and_balanced_fwd(
     need_dw: bool,
     return_predicted_tokens: bool,
     compact_ignored: bool,
-    dp_group: dist.ProcessGroup | None,
+    row_rebalancer: object | None,
     use_quack: bool | None,
     tuned: bool,
     fp8_bwd: bool | None = None,
@@ -1213,7 +1143,7 @@ def _run_compacted_and_balanced_fwd(
     pos_1based: Tensor | None = None
     valid_idx_cpu: Tensor | None = None
     n_valid = n_rows
-    if compact_ignored:
+    if compact_ignored and n_rows > 0:
         valid_mask = targets_1d != ignore_index
         if use_triton_gather:
             pos_1based = valid_mask.cumsum(0, dtype=torch.int32)
@@ -1226,34 +1156,16 @@ def _run_compacted_and_balanced_fwd(
         n_valid_t = torch.tensor([n_rows], device=device, dtype=torch.int64)
 
     # Single host sync for both local n_valid AND cross-rank DP counts.
+    rebalance_state = None
     balanced = False
-    send_splits: list[int] = []
-    recv_splits: list[int] = []
     ref_aligned_rows: int | None = None
-    use_dp = dp_group is not None and dist.is_initialized() and dist.get_world_size(dp_group) > 1
+    use_dp = row_rebalancer is not None and row_rebalancer.is_active()
 
     if use_dp:
-        assert dp_group is not None
-        world = dist.get_world_size(dp_group)
-        rank = dist.get_rank(dp_group)
-        all_counts_t = torch.empty((world,), device=device, dtype=torch.int64)
-        dist.all_gather_into_tensor(all_counts_t, n_valid_t, group=dp_group)
-        counts = all_counts_t.tolist()
-        n_valid = counts[rank]
-        if max(counts) - min(counts) >= _MIN_BALANCE_SKEW and sum(counts) > 0:
-            matrix, target_counts = _compute_rebalance_splits(counts)
-            send_splits = matrix[rank]
-            recv_splits = [matrix[src][rank] for src in range(world)]
-            work_rows = target_counts[rank]
-            max_target = max(target_counts)
-            ref_aligned_rows = max_target + ((-max_target) % row_align)
-            balanced = True
-        else:
-            work_rows = n_valid
-            max_c = max(counts)
-            ref_aligned_rows = max_c + ((-max_c) % row_align)
+        n_valid, work_rows, ref_aligned_rows, rebalance_state = row_rebalancer.plan(n_valid_t, row_align=row_align)
+        balanced = rebalance_state.balanced
     else:
-        if compact_ignored and use_triton_gather:
+        if compact_ignored and n_rows > 0 and use_triton_gather:
             n_valid = int(n_valid_t.item())
         work_rows = n_valid
 
@@ -1300,26 +1212,18 @@ def _run_compacted_and_balanced_fwd(
         x_work = x_2d.index_select(0, valid_idx_cpu)
         t_work = targets_1d.index_select(0, valid_idx_cpu)
 
-    # Rebalance across DP ranks on the default stream.
+    # Rebalance across DP ranks on the default stream (rebalancer guarantees work_rows > 0 whenever balanced=True).
     if balanced:
-        assert dp_group is not None
-        pad = (-work_rows) % row_align
-        x_recv_pad = torch.empty((work_rows + pad, hidden), device=device, dtype=x_work.dtype)
-        t_recv_pad = torch.empty((work_rows + pad,), device=device, dtype=t_work.dtype)
-        dist.all_to_all_single(x_recv_pad[:work_rows], x_work, recv_splits, send_splits, group=dp_group)
-        dist.all_to_all_single(t_recv_pad[:work_rows], t_work, recv_splits, send_splits, group=dp_group)
-        if pad:
-            x_recv_pad[work_rows:].zero_()
-            t_recv_pad[work_rows:].fill_(ignore_index)
-        x_work = x_recv_pad
-        t_work = t_recv_pad
+        x_work, t_work, pad = row_rebalancer.scatter(
+            x_work, t_work, row_align=row_align, ignore_index=ignore_index, state=rebalance_state
+        )
         pre_aligned = True
 
     if work_rows == 0:
         loss_rows_out = torch.zeros((n_rows,), device=device, dtype=torch.float32)
         pred_out = torch.full((n_rows,), -1, device=device, dtype=torch.int64) if return_predicted_tokens else None
         dx_out = torch.zeros_like(x_2d) if need_dx else None
-        dw_zero = torch.zeros((vocab, hidden), device=device, dtype=torch.float32) if need_dw else None
+        dw_zero = torch.zeros((vocab, hidden), device=device, dtype=weight_dtype or w_2d.dtype) if need_dw else None
         return loss_rows_out, pred_out, dx_out, dw_zero, None, None, None
 
     if pre_aligned:
@@ -1350,23 +1254,7 @@ def _run_compacted_and_balanced_fwd(
 
     # Return borrowed outputs on default stream, packing (loss, pred) into one collective when both exist.
     if balanced:
-        assert dp_group is not None
-        if pred_work is not None:
-            meta_send = torch.empty((work_rows, 2), device=device, dtype=torch.int64)
-            meta_send[:, 0] = loss_work.view(torch.int32).to(torch.int64)
-            meta_send[:, 1] = pred_work
-            meta_recv = torch.empty((n_valid, 2), device=device, dtype=torch.int64)
-            dist.all_to_all_single(meta_recv, meta_send, send_splits, recv_splits, group=dp_group)
-            loss_work = meta_recv[:, 0].to(torch.int32).view(torch.float32)
-            pred_work = meta_recv[:, 1].contiguous()
-        else:
-            loss_own = torch.empty((n_valid,), device=device, dtype=torch.float32)
-            dist.all_to_all_single(loss_own, loss_work, send_splits, recv_splits, group=dp_group)
-            loss_work = loss_own
-        if dx_work is not None:
-            dx_own = torch.empty((n_valid, hidden), device=device, dtype=dx_work.dtype)
-            dist.all_to_all_single(dx_own, dx_work, send_splits, recv_splits, group=dp_group)
-            dx_work = dx_own
+        loss_work, pred_work, dx_work = row_rebalancer.gather(loss_work, pred_work, dx_work, rebalance_state)
 
     if not is_compacted:
         return loss_work, pred_work, dx_work, dw_fp32, last_dlogits, last_x, fp8_dw_state
@@ -1443,10 +1331,10 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
         return_predicted_tokens: bool = True,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         compact_ignored: bool = True,
-        dp_group: dist.ProcessGroup | None = None,
+        row_rebalancer: object | None = None,
         use_quack: bool | None = None,
         tuned: bool = False,
-        fp8_bwd: bool | None = None,
+        fp8_bwd: bool | None = False,
     ) -> tuple[Tensor, Tensor | None]:
         x_dtype = x.dtype
         weight_dtype = weight.dtype
@@ -1470,8 +1358,8 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
         if not targets_1d.is_contiguous():
             targets_1d = targets_1d.contiguous()
 
-        effective_dp_group = (
-            dp_group if (reduction == "sum" or num_items_in_batch is not None or not need_dw) else None
+        effective_rebalancer = (
+            row_rebalancer if (reduction == "sum" or num_items_in_batch is not None or not need_dw) else None
         )
         loss_rows, predicted, dx, dw_fp32, last_dlogits_chunk, last_x_chunk, fp8_dw_state = (
             _run_compacted_and_balanced_fwd(
@@ -1485,7 +1373,7 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
                 need_dw=need_dw,
                 return_predicted_tokens=return_predicted_tokens,
                 compact_ignored=compact_ignored,
-                dp_group=effective_dp_group,
+                row_rebalancer=effective_rebalancer,
                 use_quack=use_quack,
                 tuned=tuned,
                 fp8_bwd=fp8_bwd,
@@ -1599,10 +1487,10 @@ def chunked_linear_cross_entropy(
     return_predicted_tokens: bool = True,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     compact_ignored: bool = True,
-    dp_group: dist.ProcessGroup | None = None,
+    row_rebalancer: object | None = None,
     use_quack: bool | None = None,
     tuned: bool = False,
-    fp8_bwd: bool | None = None,
+    fp8_bwd: bool | None = False,
 ) -> tuple[Tensor, Tensor | None]:
     """Chunked ``lm_head`` projection + optional logit softcap + cross-entropy with deferred last-chunk ``dW``.
 
@@ -1620,15 +1508,15 @@ def chunked_linear_cross_entropy(
         chunk_size: target rows per logits tile (default 16384; small <=6.25% tails are absorbed cleanly).
         compact_ignored: strip ``targets == ignore_index`` rows before the ``lm_head`` GEMM (exact under
             ``train_on_completions_only: true``, skipping prompt tokens completely).
-        dp_group: optional DP process group whose ranks share identical ``weight`` and uniform upstream ``dloss``
-            (e.g. FSDP2/DDP with ``average_tokens_across_devices: true``); when given, rebalances asymmetric
-            supervised token counts across ranks via ``all_to_all_single``.
+        row_rebalancer: optional DP row rebalancer (``halo.trainers.fused_ce_rebalance.DPRowRebalancer``) whose ranks
+            share identical ``weight`` and uniform upstream ``dloss``; rebalances asymmetric supervised rows across
+            ranks via ``all_to_all_single``.
         use_quack: ``None`` auto-selects ``quack.gemm_interface`` on multi-chunk ``dW`` when installed and 8-aligned;
             ``False`` forces the cuBLASLt PyTorch fallback; ``True`` enables ``quack`` whenever aligned.
         tuned: passed through to ``quack`` GEMMs when active (default ``False`` to avoid multi-minute autotuning).
-        fp8_bwd: ``None`` auto-enables exact-1-hot absorbed-scale FP8 backward on SM90+/SM100 single-chunk BF16 runs
-            with ``M >= 1024`` (keeps ``fwd`` pure BF16 for identical loss/argmax and ``cos >= 0.99999`` gradients);
-            ``False`` forces pure BF16 backward; ``True`` enables FP8 backward whenever shapes are 16-aligned.
+        fp8_bwd: ``False`` (default) forces pure BF16 backward; ``True`` explicitly enables the exact-1-hot
+            absorbed-scale FP8 backward on SM100+ whenever shapes are 16-aligned; ``None`` auto-enables it on SM100+
+            single-chunk BF16 runs with ``M >= 1024``.
 
     Returns:
         ``(loss, predicted_tokens)`` where ``loss`` is a scalar fp32 tensor and ``predicted_tokens`` is ``[N]`` int64
@@ -1653,7 +1541,7 @@ def chunked_linear_cross_entropy(
         raise ValueError("chunked_linear_cross_entropy requires CUDA tensors.")
 
     n_rows = targets.numel()
-    if n_rows == 0:
+    if n_rows == 0 and (row_rebalancer is None or not row_rebalancer.is_active()):
         zero_loss = hidden.sum().float() * 0.0 + weight.sum().float() * 0.0
         empty_pred = torch.empty(0, device=hidden.device, dtype=torch.int64) if return_predicted_tokens else None
         return zero_loss, empty_pred
@@ -1688,7 +1576,7 @@ def chunked_linear_cross_entropy(
             need_dw=False,
             return_predicted_tokens=return_predicted_tokens,
             compact_ignored=compact_ignored,
-            dp_group=dp_group,
+            row_rebalancer=row_rebalancer,
             use_quack=use_quack,
             tuned=tuned,
             fp8_bwd=False,
@@ -1713,7 +1601,7 @@ def chunked_linear_cross_entropy(
         return_predicted_tokens,
         chunk_size,
         compact_ignored,
-        dp_group,
+        row_rebalancer,
         use_quack,
         tuned,
         fp8_bwd,
@@ -1731,16 +1619,24 @@ def warm_chunked_linear_ce_kernels(
     use_quack: bool | None = None,
     tuned: bool = False,
 ) -> None:
-    """Rank-local pre-compilation of Triton CE, compact/scatter, FP8 bwd, and optional ``quack`` GEMMs before collectives."""
+    """Rank-local pre-compilation of Triton CE, compact/scatter, and optional ``quack`` GEMMs before collectives.
+
+    Uses a small ``EVEN_V``-equivalent vocab width (``<= 8192``) so warmup allocates ~90 MiB instead of ~5.9 GiB
+    at full 262k vocab while compiling the exact same Triton and ``quack`` kernel specializations.
+    """
     if not torch.cuda.is_available():
         return
     dev = device or torch.device(f"cuda:{torch.cuda.current_device()}")
-    weight = torch.zeros((vocab_size, hidden_size), device=dev, dtype=dtype, requires_grad=True)
-    for n_rows, cs, compact, fp8_flag in (
-        (16, min(chunk_size, 16), False, False),
-        (32, 16, False, False),
+    block_v, _ = _ce_launch_config(vocab_size)
+    rem = vocab_size % block_v
+    warm_v = block_v if rem == 0 else min(vocab_size, block_v + rem)
+    weight = torch.zeros((warm_v, hidden_size), device=dev, dtype=dtype, requires_grad=True)
+    # Cover single-chunk, 3-chunk (store + add_inplace + finalize), compacted/uncompacted, and pred on/off.
+    for n_rows, cs, compact, return_pred in (
+        (16, min(chunk_size, 16), False, True),
+        (48, 16, False, False),
+        (24, 16, True, True),
         (24, 16, True, False),
-        (32, 32, False, True),
     ):
         x = torch.zeros((n_rows, hidden_size), device=dev, dtype=dtype, requires_grad=True)
         targets = torch.zeros((n_rows,), device=dev, dtype=torch.long)
@@ -1753,31 +1649,36 @@ def warm_chunked_linear_ce_kernels(
             num_items_in_batch=max(1, n_rows) if compact else None,
             reduction="sum",
             softcap=softcap,
-            return_predicted_tokens=True,
+            return_predicted_tokens=return_pred,
             chunk_size=cs,
             compact_ignored=compact,
             use_quack=use_quack,
             tuned=tuned,
-            fp8_bwd=fp8_flag,
+            fp8_bwd=False,
         )
         loss.backward()
         weight.grad = None
     with torch.no_grad():
-        x_eval = torch.zeros((16, hidden_size), device=dev, dtype=dtype)
-        targets_eval = torch.zeros((16,), device=dev, dtype=torch.long)
-        chunked_linear_cross_entropy(
-            x_eval,
-            weight,
-            targets_eval,
-            reduction="sum",
-            softcap=softcap,
-            return_predicted_tokens=False,
-            chunk_size=16,
-            compact_ignored=False,
-            use_quack=use_quack,
-            tuned=tuned,
-        )
+        for compact, return_pred in ((False, False), (True, True)):
+            x_eval = torch.zeros((24 if compact else 16, hidden_size), device=dev, dtype=dtype)
+            targets_eval = torch.zeros((x_eval.shape[0],), device=dev, dtype=torch.long)
+            if compact:
+                targets_eval[:8] = LABEL_IGNORE_INDEX
+            chunked_linear_cross_entropy(
+                x_eval,
+                weight,
+                targets_eval,
+                reduction="sum",
+                softcap=softcap,
+                return_predicted_tokens=return_pred,
+                chunk_size=16,
+                compact_ignored=compact,
+                use_quack=use_quack,
+                tuned=tuned,
+            )
     del weight
-    logger.info(
-        f"Warmed chunked_linear_ce kernels (V={vocab_size}, H={hidden_size}, dtype={dtype}, softcap={softcap})"
+    torch.cuda.empty_cache()
+    logger.debug(
+        f"Warmed chunked_linear_ce kernels (V={vocab_size}, warm_V={warm_v}, H={hidden_size}, "
+        f"dtype={dtype}, softcap={softcap})"
     )

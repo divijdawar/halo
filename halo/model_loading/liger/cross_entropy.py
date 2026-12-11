@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from liger_kernel.transformers import LigerCrossEntropyLoss
@@ -18,7 +18,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.chunked_linear_ce import chunked_linear_cross_entropy
+from halo.kernels.chunked_linear_ce import chunked_linear_ce_enabled, chunked_linear_cross_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -28,27 +28,27 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 
-# Optional DP process group for cross-rank supervised-token rebalancing inside chunked_linear_cross_entropy.
+# Optional DP row rebalancer for cross-rank supervised-token balancing inside chunked_linear_cross_entropy.
 # Scoped via ContextVar so it never pollutes model.forward(**kwargs) and stays None for CP/TP/PP/eval/unit tests.
-_fused_ce_dp_group: ContextVar[dist.ProcessGroup | None] = ContextVar("fused_ce_dp_group", default=None)
+_fused_ce_row_rebalancer: ContextVar[object | None] = ContextVar("fused_ce_row_rebalancer", default=None)
 
 
 @contextlib.contextmanager
-def fused_ce_dp_group(group: dist.ProcessGroup | None) -> Iterator[None]:
-    """Scope ``group`` as the DP process group for softcapped fused linear CE inside this block."""
-    token = _fused_ce_dp_group.set(group)
+def fused_ce_row_rebalancer(rebalancer: object | None) -> Iterator[None]:
+    """Scope ``rebalancer`` for softcapped fused linear CE inside this block."""
+    token = _fused_ce_row_rebalancer.set(rebalancer)
     try:
         yield
     finally:
-        _fused_ce_dp_group.reset(token)
+        _fused_ce_row_rebalancer.reset(token)
 
 
-def _current_fused_ce_dp_group() -> dist.ProcessGroup | None:
-    return _fused_ce_dp_group.get()
+def _current_fused_ce_row_rebalancer() -> object | None:
+    return _fused_ce_row_rebalancer.get()
 
 
 def _use_chunked_softcap_kernel(hidden: torch.Tensor) -> bool:
-    return hidden.is_cuda
+    return hidden.is_cuda and chunked_linear_ce_enabled()
 
 
 @functools.lru_cache(maxsize=1)
@@ -170,12 +170,25 @@ def _fused_softcap_causal_lm_loss(
             f"support DFT token scaling (use_token_scaling=True). Set fused_linear_cross_entropy: false "
             f"in liger_kernel_config."
         )
+    for key in ("label_smoothing", "lse_square_scale", "return_z_loss"):
+        if kwargs.get(key):
+            raise ValueError(
+                f"Liger fused_linear_cross_entropy with logit softcapping on {type(model).__name__} does not "
+                f"support {key}. Set fused_linear_cross_entropy: false in liger_kernel_config."
+            )
+    if kwargs.get("weight") is not None:
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy with logit softcapping on {type(model).__name__} does not "
+            f"support per-class loss weights (weight). Set fused_linear_cross_entropy: false "
+            f"in liger_kernel_config."
+        )
     ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
     targets = F.pad(labels, (0, 1), value=ignore_index)[..., 1:] if shift_labels is None else shift_labels
     flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
     targets = targets.reshape(-1).to(device=flat_hidden.device).contiguous()
     if targets.numel() == 0:
-        return flat_hidden.sum().float() * 0.0, None
+        # Keep lm_head.weight in the graph so FSDP2 grad-presence matches a non-empty batch.
+        return (flat_hidden.sum() + model.lm_head.weight.sum()).float() * 0.0, None
 
     return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
     num_items_in_batch = kwargs.get("num_items_in_batch")
@@ -194,20 +207,28 @@ def _fused_softcap_causal_lm_loss(
             softcap=transform.softcap,
             return_predicted_tokens=return_token_accuracy,
             compact_ignored=True,
-            dp_group=_current_fused_ce_dp_group(),
+            row_rebalancer=_current_fused_ce_row_rebalancer(),
         )
     else:
-        loss_sum, predicted = fused_head_ce_sum(
-            model.lm_head,
-            transform,
-            flat_hidden,
-            targets,
-            ignore_index=ignore_index,
-            return_predicted_tokens=return_token_accuracy,
-        )
+        if flat_hidden.is_cuda:
+            loss_sum, predicted = fused_head_ce_sum(
+                model.lm_head,
+                transform,
+                flat_hidden,
+                targets,
+                ignore_index=ignore_index,
+                return_predicted_tokens=return_token_accuracy,
+            )
+        else:
+            # Liger's fused kernel is CUDA-only; the CPU path runs the same softcapped CE eagerly.
+            logits = transform.project(model.lm_head, flat_hidden).float()
+            loss_sum = F.cross_entropy(logits, targets, ignore_index=ignore_index, reduction="sum")
+            predicted = logits.argmax(dim=-1) if return_token_accuracy else None
         if num_items_in_batch is not None:
             if torch.is_tensor(num_items_in_batch):
-                num_items_in_batch = num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
+                num_items_in_batch = num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype).clamp(min=1)
+            else:
+                num_items_in_batch = max(num_items_in_batch, 1)
             loss = loss_sum / num_items_in_batch
         else:
             loss = loss_sum / supervised.sum().clamp(min=1).to(loss_sum.dtype)
@@ -258,13 +279,30 @@ def _fused_causal_lm_loss(
     return loss, token_accuracy
 
 
-def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
+# Multimodal inputs kept in the forward signature only on `*ForConditionalGeneration` heads so HF Trainer's
+# signature-driven column stripping keeps them while text-only FLCE models never advertise `token_type_ids`.
+_MULTIMODAL_FORWARD_PARAMS = (
+    "pixel_values",
+    "pixel_values_videos",
+    "input_features",
+    "input_features_mask",
+    "token_type_ids",
+    "mm_token_type_ids",
+    "image_position_ids",
+    "video_position_ids",
+    "per_layer_inputs",
+)
+
+
+def build_lce_forward(
+    router_aux_loss_in_head: bool = False, fp32_logits: bool = False, *, multimodal: bool = False
+) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
-    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap runs inside Liger's fused
-    linear cross-entropy kernel; a vocabulary cut is refused. ``router_aux_loss_in_head`` refuses
-    ``output_router_logits``, since nothing would add that term to the objective. ``fp32_logits`` casts the logits of a
-    forward that returns them, as the family's own head does. The backbone takes and returns the cache under the name
-    its forward declares, since remote code keeps the legacy one."""
+    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap runs inside the chunked
+    softcapped linear-CE kernel on CUDA (or eager PyTorch on CPU); a vocabulary cut is refused.
+    ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the objective.
+    ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The backbone takes
+    and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -292,6 +330,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             kwargs["output_router_logits"] = router_logits_flag
 
         cache_name = resolve_cache_name(self.model.forward)
+        backbone_kwargs = (
+            {name: kwargs.pop(name) for name in _MULTIMODAL_FORWARD_PARAMS if name in kwargs} if multimodal else {}
+        )
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -299,6 +340,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **{cache_name: cache},
+            **backbone_kwargs,
             **kwargs,
         )
 
@@ -329,6 +371,17 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             attentions=outputs.attentions,
             router_logits=getattr(outputs, "router_logits", None),
         )
+
+    if multimodal:
+        sig = inspect.signature(lce_forward)
+        params = list(sig.parameters.values())
+        var_kw = params.pop()
+        params.extend(
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None)
+            for name in _MULTIMODAL_FORWARD_PARAMS
+        )
+        params.append(var_kw)
+        lce_forward.__signature__ = sig.replace(parameters=params)
 
     return lce_forward
 

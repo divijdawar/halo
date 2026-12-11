@@ -140,7 +140,7 @@ def test_fused_ce_dp_group_eligible_for_dp_ep_training(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     trainer = _make_dp_trainer()
-    assert trainer._fused_ce_dp_group(num_items_in_batch=torch.tensor(128)) is dist.group.WORLD
+    assert trainer._fused_ce_dp_group(trainer.model, num_items_in_batch=torch.tensor(128)) is dist.group.WORLD
 
 
 @pytest.mark.parametrize(
@@ -161,7 +161,7 @@ def test_fused_ce_dp_group_disabled_when_ineligible(monkeypatch, overrides, num_
     monkeypatch.setattr(dist, "is_initialized", lambda: dist_init)
     monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
     trainer = _make_dp_trainer(**overrides)
-    assert trainer._fused_ce_dp_group(num_items_in_batch=num_items) is None
+    assert trainer._fused_ce_dp_group(trainer.model, num_items_in_batch=num_items) is None
 
 
 if __name__ == "__main__":

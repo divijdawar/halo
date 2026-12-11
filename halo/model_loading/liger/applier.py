@@ -15,7 +15,7 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LigerFamilySpec
-from halo.model_loading.liger.fused_modules import GLU_FLAGS, apply_fused_modules, apply_fused_modules_to_model
+from halo.model_loading.liger.fused_modules import apply_fused_modules, apply_fused_modules_to_model
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.model_loading.remote_code import register_remote_class_hook
 from halo.runtime.ranks import is_global_main_process
@@ -88,7 +88,7 @@ class LigerApplier:
             if spec.rms_norm or spec.gated_rms_norm:
                 yield "rms_norm", True
             if spec.glu_mlp:
-                yield GLU_FLAGS[0], True
+                yield spec.glu_flag, True
         yield "model", None
 
     def __call__(self, **kwargs) -> list[str]:

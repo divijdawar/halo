@@ -520,7 +520,7 @@ def test_the_applier_offers_only_the_roles_the_spec_fills(subtests):
                 assert parameters == upstream, f"{spec.model_types[0]} no longer offers upstream's kernel set"
                 continue
             assert ("rms_norm" in parameters) == bool(spec.rms_norm or spec.gated_rms_norm)
-            assert ("swiglu" in parameters) == bool(spec.glu_mlp)
+            assert (spec.glu_flag in parameters) == bool(spec.glu_mlp)
             assert ("fused_linear_cross_entropy" in parameters) == bool(spec.causal_lm)
 
 

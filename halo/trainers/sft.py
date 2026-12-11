@@ -15,7 +15,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.liger.cross_entropy import fused_ce_dp_group
+from halo.model_loading.liger.cross_entropy import fused_ce_row_rebalancer
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -26,6 +26,7 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.fused_ce_rebalance import DPRowRebalancer
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -169,9 +170,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            dp_group = self._fused_ce_dp_group(model, num_items_in_batch)
+            rebalancer = DPRowRebalancer(dp_group) if dp_group is not None else None
             with (
                 expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]),
-                fused_ce_dp_group(self._fused_ce_dp_group(num_items_in_batch)),
+                fused_ce_row_rebalancer(rebalancer),
             ):
                 loss, outputs = Trainer.compute_loss(
                     self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
@@ -183,21 +186,23 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         )
         return (loss, outputs) if return_outputs else loss
 
-    def _fused_ce_dp_group(self, num_items_in_batch) -> dist.ProcessGroup | None:
+    def _fused_ce_dp_group(self, model, num_items_in_batch) -> dist.ProcessGroup | None:
         """DP process group eligible for cross-rank supervised-token rebalancing in softcapped fused linear CE.
 
         Safe only when every rank in ``WORLD`` shares identical ``lm_head.weight``, averages ``dW`` over ``WORLD``,
         and applies the same upstream ``1 / num_items_in_batch`` scale (training, ``average_tokens_across_devices``,
-        no TP/CP/PP)."""
+        no TP/CP/PP/ETP, and a single NVLink domain so the rebalancing collectives stay on fast fabric)."""
         config = self.parallelism_config
         if (
-            not self.model.training
+            not model.training
             or not self.args.use_liger_kernel
             or not self.args.average_tokens_across_devices
             or num_items_in_batch is None
             or config.tp_size > 1
             or config.cp_size > 1
             or config.pp_size > 1
+            or getattr(config, "expert_tp_size", 1) > 1
+            or getattr(config, "num_nvlink_domains", 1) != 1
             or not dist.is_initialized()
             or dist.get_world_size() <= 1
         ):
