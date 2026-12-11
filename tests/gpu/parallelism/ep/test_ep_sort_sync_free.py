@@ -96,6 +96,8 @@ GEMM_CONTROLS = {
     "one_row_warm_up": ("compute.GROUPED_MM_SMALL_TILE_DIM = 0", "grouped_gemm_tile_control_findings"),
 }
 _GEMM_LAZY_LOAD_PROBE = """
+import os
+os.environ["HALO_SONIC_MOE"] = {sonic_moe!r}
 import torch
 from halo.distributed.expert_parallel.moe_layer import compute
 from tests.gpu.parallelism.ep import test_ep_sort_sync_free as check
@@ -414,11 +416,27 @@ def grouped_gemm_tile_control_findings(device, case: int, order: str) -> list[st
     ]
 
 
-def grouped_gemm_probe(case: int, order: str, *, control: str | None = None) -> list[str]:
-    """:func:`grouped_gemm_lazy_load_findings`, or a :data:`GEMM_CONTROLS` control's findings, in a fresh
-    interpreter."""
-    setup, findings = GEMM_CONTROLS[control] if control else ("", "grouped_gemm_lazy_load_findings")
+def sonic_moe_lazy_load_findings(device, case: int, order: str) -> list[str]:
+    """Post-warmup CUDA lazy loads on the default SonicMoE path (no CUTLASS-name tile check, since SM100+ runs Quack)."""
+    label, loads, _ = profiled_gemm_region(device, case, order)
+    findings = []
+    for name, index, _ in loads:
+        if index == 0:
+            continue
+        where = "outside every receive" if index is None else f"in receive {index}"
+        findings.append(f"receive size: {label} (sonic_moe), {order}: CUDA loaded {name} {where} past the warm-up")
+    return findings
+
+
+def grouped_gemm_probe(case: int, order: str, *, control: str | None = None, sonic_moe: bool = False) -> list[str]:
+    """:func:`grouped_gemm_lazy_load_findings`, :func:`sonic_moe_lazy_load_findings`, or a :data:`GEMM_CONTROLS`
+    control's findings, in a fresh interpreter."""
+    if sonic_moe:
+        setup, findings = "", "sonic_moe_lazy_load_findings"
+    else:
+        setup, findings = GEMM_CONTROLS[control] if control else ("", "grouped_gemm_lazy_load_findings")
     probe = _GEMM_LAZY_LOAD_PROBE.format(
+        sonic_moe="1" if sonic_moe else "0",
         setup=setup,
         marker=_LAZY_LOAD_MARKER,
         findings=findings,
@@ -439,11 +457,13 @@ def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
         for order in SWEEP_ORDERS
         for finding in grouped_gemm_probe(case, order)
     ]
+    sonic_findings = [finding for order in SWEEP_ORDERS for finding in grouped_gemm_probe(2, order, sonic_moe=True)]
     no_warm_up = grouped_gemm_probe(0, SWEEP_ORDERS[0], control="no_gemm_warm_up")
     one_row = grouped_gemm_probe(0, SWEEP_ORDERS[0], control="one_row_warm_up")
     step_one = [finding for finding in findings if finding.startswith("first receive")]
     expert_bias = [finding for finding in findings if finding.startswith("expert-bias GEMM")]
     log(f"[expert compute lazy loads] {[finding for finding in findings if finding not in step_one + expert_bias]}")
+    log(f"[sonic_moe lazy loads] {sonic_findings}")
     log(f"[expert compute lazy loads in the first receive, step-1 loads] {step_one}")
     log(f"[expert-bias one-hot GEMM lazy loads, the known limit] {expert_bias}")
     log(f"[grouped GEMM lazy loads, GEMM warm-up stubbed out] {no_warm_up}")
@@ -458,6 +478,7 @@ def check_grouped_gemm_lazy_loads() -> dict[str, bool]:
         "expert_compute_loads_no_kernel_past_its_first_receive": not any(
             finding.startswith("receive size") for finding in findings
         ),
+        "sonic_moe_loads_no_kernel_past_its_first_receive": not sonic_findings,
     }
 
 

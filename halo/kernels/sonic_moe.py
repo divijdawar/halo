@@ -15,21 +15,25 @@ import triton.language as tl
 
 from halo.env import env_flag
 from halo.hardware import supports_grouped_mm
-from halo.kernels.fused_glu import GluCombine, _gelu_tanh_terms
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.fused_glu import (
+    GELU_SQRT_2_OVER_PI,
+    GELU_TANH_COEFF,
+    GluCombine,
+    clamped_glu_terms,
+    gelu_tanh_terms,
+    glu_forward_packed_into,
+)
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, materialize_valid_strides
 from halo.kernels.jit_cache import silence_cute_dsl_deprecations
 from halo.kernels.moe_permute import build_inv_map, gather_reduce_rows
 
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16})
 _SUPPORTED_ACTIVATION_IDS = frozenset({0, 1, 2})
 
-# torch's tanh-GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + k * x^3))).
-_GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
-_GELU_TANH_COEFF = tl.constexpr(0.044715)
 _BLOCK_I_MAX = 1024
 _BLOCK_I_MIN = 16
-_FWD_GLU_ROWS = 2
 _WARMUP_ROWS_SMALL = 1
+_WARMUP_ROWS_GROUPED_MM_LARGE = GROUPED_MM_SMALL_TILE_DIM + 1
 _WARMUP_STRIDE_PAD = 64
 _QUACK_TMA_ALIGN = 8
 # Per-role SM100 2-CTA Quack tile/schedule configs with hardware TMA gather4 (no cp.async DSMEM hazard).
@@ -45,11 +49,14 @@ _QUACK_LARGE_GATHER_SWIZZLE = 1
 _QUACK_LARGE_GATHER_THRESHOLD = 1024
 _QUACK_SMALL_M_THRESHOLDS: dict[str, int] = {"fwd_w1": 256, "bwd_dh": 256}
 _QUACK_STATIC_SCHED_ROLES = frozenset({"fwd_w2"})
-_WARMUP_ROWS_LARGE = max(GROUPED_MM_SMALL_TILE_DIM + 1, max(_QUACK_SMALL_M_THRESHOLDS.values()) + 1)
 
-# (role, tier_id, dtype, device_index) -> immutable quack _GemmPlan. Keyed independent of dynamic DeepEP shapes
-# so every training step replays the pre-built symbolic plan via ``run_gemm_plan`` with zero plan-cache misses.
-_quack_plan_cache: dict[tuple[str, int, torch.dtype, int], object] = {}
+# (role, tier_id, dim0, dim1, dtype, device_index) -> immutable quack _GemmPlan. Keyed independent of the
+# dynamic DeepEP row counts (n_tokens, n_sorted) so every training step replays the pre-built symbolic plan via
+# ``run_gemm_plan`` with zero plan-cache misses, while distinct model widths never share a plan built for another.
+_quack_plan_cache: dict[tuple[str, int, int, int, torch.dtype, int], object] = {}
+# (experts_per_rank, hidden, intermediate, top_k, combine, device_index, dtype) already warmed in this process:
+# every EP layer shares the same kernel binaries, so only the first layer pays the compile cost.
+_warmed_keys: set[tuple[int, int, int, int, GluCombine, int, torch.dtype]] = set()
 
 
 @functools.lru_cache(maxsize=1)
@@ -60,11 +67,11 @@ def _quack_gemm_ops() -> tuple[object, object] | None:
         from quack.gemm_interface import gemm_dispatch, run_gemm_plan  # noqa: PLC0415 — optional SM100 CuTe-DSL dep
 
         return gemm_dispatch, run_gemm_plan
-    except Exception:
+    except ImportError:
         return None
 
 
-def _use_quack_gather(recv_x: torch.Tensor, gate_up_proj: torch.Tensor, down_proj: torch.Tensor) -> bool:
+def _uses_quack_gather(recv_x: torch.Tensor, gate_up_proj: torch.Tensor, down_proj: torch.Tensor) -> bool:
     """Whether to route SonicMoE's grouped GEMMs through Quack's SM100 CuTe-DSL ``gather_A`` / ``varlen_k`` kernels,
     eliminating the ``x_sorted`` and ``dy_gathered`` HBM copies in forward and backward."""
     if not recv_x.is_cuda or recv_x.dtype not in _SUPPORTED_DTYPES:
@@ -78,12 +85,12 @@ def _use_quack_gather(recv_x: torch.Tensor, gate_up_proj: torch.Tensor, down_pro
     return gate_up_proj.shape[-1] == 2 * intermediate and _quack_gemm_ops() is not None
 
 
-def _make_cu_seqlens(offs_i32: torch.Tensor) -> torch.Tensor:
+def _build_cu_seqlens(offs_i32: torch.Tensor) -> torch.Tensor:
     """Prepend ``0`` to cumulative expert ends ``[E]`` -> ``[E + 1]`` int32 for Quack varlen GEMMs."""
     return F.pad(offs_i32, (1, 0))
 
 
-def _make_padded_a_idx(sorted_token_idx: torch.Tensor) -> torch.Tensor:
+def _build_padded_a_idx(sorted_token_idx: torch.Tensor) -> torch.Tensor:
     """Cast routing indices to int32 with ``_QUACK_TILE_M`` trailing mapped zeros in the backing buffer so
     ``a_prefetch_warp`` loads near the end of an ``expandable_segments`` page never touch unmapped virtual memory."""
     n_sorted = sorted_token_idx.shape[0]
@@ -143,7 +150,7 @@ def _quack_run_role(
     a_idx: torch.Tensor | None = None,
     tier_override: int | None = None,
 ) -> None:
-    """Execute one SM100 Quack grouped GEMM using a cached 2-CTA ``_GemmPlan`` keyed by ``(role, tier, dtype, dev)``.
+    """Execute one SM100 Quack grouped GEMM using a cached 2-CTA ``_GemmPlan`` keyed by ``(role, tier, K, N, dtype, dev)``.
 
     Caller passes tensors in Quack kernel orientation (``mat_b`` already transposed to ``[E, N, K]`` or ``[N, total_K]``).
     First call builds and runs the plan via ``gemm_dispatch``; subsequent calls replay ``run_gemm_plan`` directly
@@ -156,7 +163,13 @@ def _quack_run_role(
     tier_id, tile_m, tile_n, cluster_m, cluster_n, max_swizzle, dynamic_persistent = _quack_plan_config(
         role, n_sorted, num_experts, tier_override=tier_override
     )
-    key = (role, tier_id, mat_a.dtype, mat_a.device.index if mat_a.device.index is not None else 0)
+    # Logical GEMM dims in kernel orientation: mm roles carry [rows, K] x [E, N, K]; varlen_k roles carry
+    # [K, rows] x [N, rows]. Dynamic row counts stay out of the key so plans replay across DeepEP shapes.
+    if cu_seqlens_m is not None:
+        k_dim, n_dim = mat_a.shape[-1], mat_b.shape[-2]
+    else:
+        k_dim, n_dim = mat_a.shape[0], mat_b.shape[0]
+    key = (role, tier_id, k_dim, n_dim, mat_a.dtype, mat_a.device.index if mat_a.device.index is not None else 0)
     plan = _quack_plan_cache.get(key)
     if plan is None:
         plan = gemm_dispatch(
@@ -194,54 +207,63 @@ def _quack_run_role(
 
 
 @triton.jit
-def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr):
-    up_g = tl.minimum(tl.maximum(up, -limit), limit)
-    if UP_PLUS_ONE:
-        up_g = up_g + 1.0
-    gate_a = gate if CLAMP_ACTIVATED else tl.minimum(gate, limit)
-    s = tl.sigmoid(gate_a * alpha)
-    glu = gate_a * s
-    activated = tl.minimum(glu, limit) if CLAMP_ACTIVATED else glu
-    return activated, up_g, gate_a, s, glu
-
-
-@triton.jit(do_not_specialize=["n_rows"])
-def _sonic_glu_fwd_kernel(
-    z_ptr,
-    h_ptr,
-    n_rows,
+def _glu_bwd_tile(
+    gate,
+    up,
+    dh_unw,
+    weight,
+    dz_ptr,
+    hw_ptr,
+    row_z,
+    row_h,
     width,
+    cols,
+    mask,
     alpha,
     limit,
+    compute_h_weighted,
+    compute_dz,
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
-    BLOCK_I: tl.constexpr,
-    ROWS: tl.constexpr,
 ):
-    """Single-tile forward GLU kernel (``width <= _BLOCK_I_MAX``); tanh-GELU uses libdevice ``tanh`` via
-    ``fused_glu._gelu_tanh_terms`` so its rounding matches the unfused path bit for bit."""
-    row_base = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.arange(0, BLOCK_I)
-    mask = cols < width
-    for r in tl.static_range(ROWS):
-        row = row_base + r
-        if row < n_rows:
-            row_z = row * (2 * width)
-            row_h = row * width
-            gate = tl.load(z_ptr + row_z + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            up = tl.load(z_ptr + row_z + width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
-            if ACTIVATION == 0:
-                h = (gate * tl.sigmoid(gate)) * up
-            elif ACTIVATION == 1:
-                activated, _ = _gelu_tanh_terms(gate)
-                h = activated * up
-            else:
-                activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-                h = activated * up_g
-            tl.store(h_ptr + row_h + cols, h, mask=mask)
+    """One column tile of the GLU backward: stores ``dz``/``h_weighted`` for this tile and returns ``h``."""
+    if ACTIVATION == 0:
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        h = activated * up
+        if compute_dz:
+            dh = dh_unw * weight
+            dgate = dh * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+            dup = dh * activated
+            tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
+            tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
+    elif ACTIVATION == 1:
+        activated, tanh_inner = gelu_tanh_terms(gate)
+        h = activated * up
+        if compute_dz:
+            dh = dh_unw * weight
+            inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (gate * gate))
+            act_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+            dgate = dh * up * act_grad
+            dup = dh * activated
+            tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
+            tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
+    else:
+        activated, up_g, gate_a, s, glu = clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        h = activated * up_g
+        if compute_dz:
+            dh = dh_unw * weight
+            dglu = s + gate_a * alpha * s * (1.0 - s)
+            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+            dgate = dh * up_g * dglu * gate_in
+            dup = dh * activated * up_in
+            tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
+            tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
+    if compute_h_weighted:
+        tl.store(hw_ptr + row_h + cols, h * weight, mask=mask)
+    return h
 
 
 # ``n_rows`` and the three output flags stay unspecialized: the flags are uniform runtime branches (as in
@@ -284,41 +306,26 @@ def _sonic_glu_bwd_grad_w_kernel(
         gate = tl.load(z_ptr + row_z + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         up = tl.load(z_ptr + row_z + width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         dh_unw = tl.load(dh_ptr + row_h + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        if ACTIVATION == 0:
-            sigmoid = tl.sigmoid(gate)
-            activated = gate * sigmoid
-            h = activated * up
-            if compute_dz:
-                dh = dh_unw * weight
-                dgate = dh * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-                dup = dh * activated
-                tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
-                tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
-        elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
-            h = activated * up
-            if compute_dz:
-                dh = dh_unw * weight
-                inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
-                act_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-                dgate = dh * up * act_grad
-                dup = dh * activated
-                tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
-                tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
-        else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            h = activated * up_g
-            if compute_dz:
-                dh = dh_unw * weight
-                dglu = s + gate_a * alpha * s * (1.0 - s)
-                up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
-                gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
-                dgate = dh * up_g * dglu * gate_in
-                dup = dh * activated * up_in
-                tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
-                tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
-        if compute_h_weighted:
-            tl.store(hw_ptr + row_h + cols, h * weight, mask=mask)
+        h = _glu_bwd_tile(
+            gate,
+            up,
+            dh_unw,
+            weight,
+            dz_ptr,
+            hw_ptr,
+            row_z,
+            row_h,
+            width,
+            cols,
+            mask,
+            alpha,
+            limit,
+            compute_h_weighted,
+            compute_dz,
+            ACTIVATION,
+            CLAMP_ACTIVATED,
+            UP_PLUS_ONE,
+        )
         if compute_grad_w:
             tl.store(grad_w_ptr + row, tl.sum(tl.where(mask, dh_unw * h, 0.0), axis=0))
         return
@@ -330,58 +337,34 @@ def _sonic_glu_bwd_grad_w_kernel(
         gate = tl.load(z_ptr + row_z + cols, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(z_ptr + row_z + width + cols, mask=mask, other=0.0).to(tl.float32)
         dh_unw = tl.load(dh_ptr + row_h + cols, mask=mask, other=0.0).to(tl.float32)
-        if ACTIVATION == 0:
-            sigmoid = tl.sigmoid(gate)
-            activated = gate * sigmoid
-            h = activated * up
-            if compute_dz:
-                dh = dh_unw * weight
-                dgate = dh * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-                dup = dh * activated
-                tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
-                tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
-        elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
-            h = activated * up
-            if compute_dz:
-                dh = dh_unw * weight
-                inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
-                act_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-                dgate = dh * up * act_grad
-                dup = dh * activated
-                tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
-                tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
-        else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            h = activated * up_g
-            if compute_dz:
-                dh = dh_unw * weight
-                dglu = s + gate_a * alpha * s * (1.0 - s)
-                up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
-                gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
-                dgate = dh * up_g * dglu * gate_in
-                dup = dh * activated * up_in
-                tl.store(dz_ptr + row_z + cols, dgate, mask=mask)
-                tl.store(dz_ptr + row_z + width + cols, dup, mask=mask)
+        h = _glu_bwd_tile(
+            gate,
+            up,
+            dh_unw,
+            weight,
+            dz_ptr,
+            hw_ptr,
+            row_z,
+            row_h,
+            width,
+            cols,
+            mask,
+            alpha,
+            limit,
+            compute_h_weighted,
+            compute_dz,
+            ACTIVATION,
+            CLAMP_ACTIVATED,
+            UP_PLUS_ONE,
+        )
         if compute_grad_w:
             dot += tl.where(mask, dh_unw * h, 0.0)
-        if compute_h_weighted:
-            tl.store(hw_ptr + row_h + cols, h * weight, mask=mask)
     if compute_grad_w:
         tl.store(grad_w_ptr + row, tl.sum(dot, axis=0))
 
 
 def _block_i_for_width(width: int) -> int:
     return min(_BLOCK_I_MAX, max(_BLOCK_I_MIN, triton.next_power_of_2(width)))
-
-
-def _materialize_valid_strides(tensor: torch.Tensor) -> torch.Tensor:
-    """SM100+ ``F.grouped_mm`` rejects zero-stride broadcasts and non-unit trailing strides."""
-    if tensor.stride(-1) != 1 or any(stride == 0 for stride in tensor.stride()):
-        if tensor.numel() == 0:
-            return torch.empty(tensor.shape, device=tensor.device, dtype=tensor.dtype)
-        return tensor.contiguous()
-    return tensor
 
 
 def _grouped_mm_forward(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
@@ -394,7 +377,7 @@ def _grouped_mm_forward(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Te
             outs.append(mat_a[start:end] @ mat_b[expert])
             start = end
         return torch.cat(outs, dim=0)
-    mat_a = _materialize_valid_strides(mat_a)
+    mat_a = materialize_valid_strides(mat_a)
     return F.grouped_mm(mat_a, mat_b, offs=offs)
 
 
@@ -410,8 +393,8 @@ def _grouped_mm_wgrad(mat_a: torch.Tensor, grad_out: torch.Tensor, offs: torch.T
                 out[expert] = mat_a[start:end].transpose(0, 1) @ grad_out[start:end]
             start = end
         return out
-    mat_a = _materialize_valid_strides(mat_a)
-    grad_out = _materialize_valid_strides(grad_out)
+    mat_a = materialize_valid_strides(mat_a)
+    grad_out = materialize_valid_strides(grad_out)
     return F.grouped_mm(mat_a.transpose(-2, -1), grad_out, offs=offs)
 
 
@@ -426,86 +409,38 @@ def _sonic_glu_bwd_grad_w_eager(
     compute_dz: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Eager reference for ``_sonic_glu_bwd_grad_w_kernel`` (CPU path and fp64 verification)."""
-    acc_dtype = torch.promote_types(z.dtype, torch.float32)
+    acc = torch.promote_types(z.dtype, torch.float32)
     width = z.shape[-1] // 2
-    gate = z[:, :width].to(acc_dtype)
-    up = z[:, width:].to(acc_dtype)
-    dh_unw = dh_unweighted.to(acc_dtype)
-    w = weights.to(acc_dtype).unsqueeze(-1)
-    dh = dh_unw * w
-
-    act_id = combine.activation
-    if act_id == 0:
-        sigmoid = torch.sigmoid(gate)
-        activated = gate * sigmoid
-        h = activated * up
-        dgate = dh * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-        dup = dh * activated
-    elif act_id == 1:
-        c0 = 0.7978845608028654
-        c1 = 0.044715
-        tanh_inner = torch.tanh(c0 * (gate + c1 * gate * gate * gate))
-        activated = 0.5 * gate * (1.0 + tanh_inner)
-        h = activated * up
-        inner_grad = c0 * (1.0 + 3.0 * c1 * (gate * gate))
-        act_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-        dgate = dh * up * act_grad
-        dup = dh * activated
-    else:
-        limit = combine.limit
-        alpha = combine.alpha
-        up_g = up.clamp(min=-limit, max=limit)
-        if combine.up_plus_one:
-            up_g = up_g + 1.0
-        gate_a = gate if combine.clamp_activated else gate.clamp(max=limit)
-        s = torch.sigmoid(gate_a * alpha)
-        glu = gate_a * s
-        activated = glu.clamp(max=limit) if combine.clamp_activated else glu
-        h = activated * up_g
-        dglu = s + gate_a * alpha * s * (1.0 - s)
-        up_in = ((up >= -limit) & (up <= limit)).to(acc_dtype)
-        gate_in = (glu <= limit if combine.clamp_activated else gate <= limit).to(acc_dtype)
-        dgate = dh * up_g * dglu * gate_in
-        dup = dh * activated * up_in
-
-    grad_w = (dh_unw * h).sum(dim=-1).to(weights.dtype) if compute_grad_w else None
-    h_weighted = (h * w).to(z.dtype) if compute_h_weighted else None
-    dz = torch.cat((dgate, dup), dim=-1).to(z.dtype) if compute_dz else None
+    with torch.enable_grad():
+        gate = z[:, :width].detach().to(acc).requires_grad_(compute_dz)
+        up = z[:, width:].detach().to(acc).requires_grad_(compute_dz)
+        h = combine.eager(gate, up)
+        dh = dh_unweighted.detach().to(acc)
+        w = weights.detach().to(acc)
+        dz = (
+            torch.cat(torch.autograd.grad(h, [gate, up], grad_outputs=dh * w.unsqueeze(-1)), dim=-1).to(z.dtype)
+            if compute_dz
+            else None
+        )
+    h_det = h.detach()
+    h_weighted = (h_det * w.unsqueeze(-1)).to(z.dtype) if compute_h_weighted else None
+    grad_w = (dh * h_det).sum(dim=-1).to(weights.dtype) if compute_grad_w else None
     return dz, h_weighted, grad_w
 
 
 def _sonic_glu_fwd(z: torch.Tensor, combine: GluCombine, *, pad_ragged: bool = False) -> torch.Tensor:
-    """Run single-tile Triton GLU forward on CUDA for ``width <= _BLOCK_I_MAX``, else ``combine.packed``."""
-    width = z.shape[-1] // 2
-    if not z.is_cuda or width > _BLOCK_I_MAX:
-        h = combine.packed(z).contiguous()
-        if pad_ragged and h.is_cuda and h.shape[0] > 0:
-            padded = _alloc_ragged_rows(h.shape[0], h.shape[1], device=h.device, dtype=h.dtype)
-            padded.copy_(h)
-            return padded
-        return h
+    """GLU forward via ``fused_glu``'s kernel, optionally into a ragged-padded buffer for Quack TMA loads."""
+    if not z.is_cuda:
+        return combine.packed(z).contiguous()
     z = z.contiguous()
-    n_rows = z.shape[0]
+    n_rows, two_width = z.shape
+    width = two_width // 2
     h = (
         _alloc_ragged_rows(n_rows, width, device=z.device, dtype=z.dtype)
         if pad_ragged
         else torch.empty((n_rows, width), device=z.device, dtype=z.dtype)
     )
-    if n_rows > 0:
-        _sonic_glu_fwd_kernel[(triton.cdiv(n_rows, _FWD_GLU_ROWS),)](
-            z,
-            h,
-            n_rows,
-            width,
-            combine.alpha,
-            combine.limit,
-            ACTIVATION=combine.activation,
-            CLAMP_ACTIVATED=combine.clamp_activated,
-            UP_PLUS_ONE=combine.up_plus_one,
-            BLOCK_I=_block_i_for_width(width),
-            ROWS=_FWD_GLU_ROWS,
-            num_warps=4,
-        )
+    glu_forward_packed_into(z, combine, h)
     return h
 
 
@@ -587,6 +522,67 @@ def _sonic_glu_bwd_grad_w(
     )
 
 
+def _backend_mm(
+    use_quack: bool,
+    role: str,
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    transpose_b: bool,
+    offs: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    idx_long: torch.Tensor | None = None,
+    idx_i32: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Expert-grouped ``a @ weight`` (``a @ weight^T`` when ``transpose_b``), gathering ``a``'s rows by routing idx
+    when given: Quack ``gather_A`` on SM100+, else ``index_select`` + ``F.grouped_mm``. ``weight`` is ``[E, K, N]``."""
+    if use_quack:
+        rows = idx_i32.shape[0] if idx_i32 is not None else a.shape[0]
+        cols = weight.shape[-2] if transpose_b else weight.shape[-1]
+        out = torch.empty((rows, cols), device=a.device, dtype=a.dtype)
+        _quack_run_role(
+            role, a, weight if transpose_b else weight.transpose(-2, -1), out, cu_seqlens_m=cu_seqlens, a_idx=idx_i32
+        )
+        return out
+    gathered = a.index_select(0, idx_long) if idx_long is not None else a
+    return _grouped_mm_forward(gathered, weight.transpose(-2, -1) if transpose_b else weight, offs)
+
+
+def _backend_wgrad(
+    use_quack: bool,
+    role: str,
+    a: torch.Tensor,
+    g: torch.Tensor,
+    *,
+    offs: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    gather_a_long: torch.Tensor | None = None,
+    gather_a_i32: torch.Tensor | None = None,
+    gather_g_i32: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Expert-grouped weight gradient ``a^T @ g -> [E, a_K, g_N]``, gathering ``a``'s or ``g``'s rows by routing idx
+    when given: Quack ``varlen_k`` on SM100+, else gather + ``F.grouped_mm``."""
+    if use_quack:
+        out = torch.empty((offs.shape[0], a.shape[-1], g.shape[-1]), device=a.device, dtype=a.dtype)
+        if gather_a_i32 is not None:
+            _quack_run_role(
+                role, a.transpose(0, 1), g.transpose(0, 1), out, cu_seqlens_k=cu_seqlens, a_idx=gather_a_i32
+            )
+        else:
+            _quack_run_role(
+                role,
+                g.transpose(0, 1),
+                a.transpose(0, 1),
+                out.transpose(-2, -1),
+                cu_seqlens_k=cu_seqlens,
+                a_idx=gather_g_i32,
+            )
+        return out
+    if gather_a_long is not None:
+        a = a.index_select(0, gather_a_long)
+    return _grouped_mm_wgrad(a, g, offs)
+
+
 class _SonicMoEFunction(torch.autograd.Function):
     """Fused MoE forward and memory-efficient SonicMoE backward saving only ``recv_x`` and ``gate_up``.
 
@@ -610,12 +606,12 @@ class _SonicMoEFunction(torch.autograd.Function):
         n_sorted = sorted_token_idx.shape[0]
         ctx.combine = combine
         ctx.n_sorted = n_sorted
-        use_quack = n_sorted > 0 and _use_quack_gather(recv_x, gate_up_proj, down_proj)
+        use_quack = n_sorted > 0 and _uses_quack_gather(recv_x, gate_up_proj, down_proj)
         ctx.use_quack = use_quack
 
         if n_sorted == 0:
             ctx.save_for_backward(
-                recv_x, None, gate_up_proj, down_proj, offs_i32, sorted_token_idx, sorted_weights, inv_map
+                recv_x, None, gate_up_proj, down_proj, offs_i32, None, sorted_token_idx, None, sorted_weights, inv_map
             )
             return torch.zeros((inv_map.shape[0], down_proj.shape[-1]), device=recv_x.device, dtype=recv_x.dtype)
 
@@ -623,43 +619,44 @@ class _SonicMoEFunction(torch.autograd.Function):
             recv_x = recv_x.contiguous()
             gate_up_proj = gate_up_proj.contiguous()
             down_proj = down_proj.contiguous()
-            cu_seqlens = _make_cu_seqlens(offs_i32)
-            sorted_idx_i32 = _make_padded_a_idx(sorted_token_idx)
-            z = torch.empty((n_sorted, gate_up_proj.shape[-1]), device=recv_x.device, dtype=recv_x.dtype)
-            _quack_run_role(
-                "fwd_w1",
-                recv_x,
-                gate_up_proj.transpose(-2, -1),
-                z,
-                cu_seqlens_m=cu_seqlens,
-                a_idx=sorted_idx_i32,
-            )
-            h = _sonic_glu_fwd(z, combine, pad_ragged=True)
-            y = torch.empty((n_sorted, down_proj.shape[-1]), device=recv_x.device, dtype=recv_x.dtype)
-            _quack_run_role("fwd_w2", h, down_proj.transpose(-2, -1), y, cu_seqlens_m=cu_seqlens)
-            del h
-            out = gather_reduce_rows(y, inv_map, sorted_weights)
-            del y
-            ctx.save_for_backward(
-                recv_x, z, gate_up_proj, down_proj, cu_seqlens, sorted_idx_i32, sorted_weights, inv_map
-            )
-            return out
+        cu_seqlens = _build_cu_seqlens(offs_i32) if use_quack else None
+        idx_i32 = _build_padded_a_idx(sorted_token_idx) if use_quack else None
+        mm = functools.partial(_backend_mm, use_quack, offs=offs_i32, cu_seqlens=cu_seqlens)
 
-        x_sorted = recv_x.index_select(0, sorted_token_idx)
-        z = _grouped_mm_forward(x_sorted, gate_up_proj, offs_i32)
-        del x_sorted
-        h = _sonic_glu_fwd(z, combine)
-        y = _grouped_mm_forward(h, down_proj, offs_i32)
+        z = mm("fwd_w1", recv_x, gate_up_proj, transpose_b=False, idx_long=sorted_token_idx, idx_i32=idx_i32)
+        h = _sonic_glu_fwd(z, combine, pad_ragged=use_quack)
+        y = mm("fwd_w2", h, down_proj, transpose_b=False)
         del h
         out = gather_reduce_rows(y, inv_map, sorted_weights)
         del y
-
-        ctx.save_for_backward(recv_x, z, gate_up_proj, down_proj, offs_i32, sorted_token_idx, sorted_weights, inv_map)
+        ctx.save_for_backward(
+            recv_x,
+            z,
+            gate_up_proj,
+            down_proj,
+            offs_i32,
+            cu_seqlens,
+            sorted_token_idx if not use_quack else None,
+            idx_i32,
+            sorted_weights,
+            inv_map,
+        )
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        recv_x, z, gate_up_proj, down_proj, offs_or_cu, sorted_token_idx, sorted_weights, inv_map = ctx.saved_tensors
+        (
+            recv_x,
+            z,
+            gate_up_proj,
+            down_proj,
+            offs_i32,
+            cu_seqlens,
+            sorted_token_idx,
+            idx_i32,
+            sorted_weights,
+            inv_map,
+        ) = ctx.saved_tensors
         needs_x, needs_w1, needs_w2, _, _, needs_w = ctx.needs_input_grad[:6]
 
         if ctx.n_sorted == 0:
@@ -673,87 +670,23 @@ class _SonicMoEFunction(torch.autograd.Function):
             return None, None, None, None, None, None, None, None
 
         combine = ctx.combine
+        use_quack = ctx.use_quack
         dx = dw1 = dw2 = dw = None
         needs_upstream = needs_x or needs_w1
 
-        if ctx.use_quack:
-            cu_seqlens = offs_or_cu
-            grad_out = grad_out.to(down_proj.dtype).contiguous()
-            n_sorted = ctx.n_sorted
-
-            if needs_upstream or needs_w:
-                dh_unweighted = torch.empty(
-                    (n_sorted, down_proj.shape[-2]), device=grad_out.device, dtype=grad_out.dtype
-                )
-                _quack_run_role(
-                    "bwd_dh",
-                    grad_out,
-                    down_proj,
-                    dh_unweighted,
-                    cu_seqlens_m=cu_seqlens,
-                    a_idx=sorted_token_idx,
-                )
-                dz, h_weighted, grad_w = _sonic_glu_bwd_grad_w(
-                    z,
-                    dh_unweighted,
-                    sorted_weights,
-                    combine,
-                    compute_grad_w=needs_w,
-                    compute_h_weighted=needs_w2,
-                    compute_dz=needs_upstream,
-                    pad_ragged=True,
-                )
-                del dh_unweighted
-                if needs_w:
-                    dw = grad_w
-            else:
-                h_weighted = _alloc_ragged_rows(n_sorted, down_proj.shape[-2], device=z.device, dtype=z.dtype)
-                h_weighted.copy_(_sonic_glu_fwd(z, combine) * sorted_weights.unsqueeze(-1).to(z.dtype))
-                dz = None
-
-            if needs_w2:
-                dw2 = torch.empty_like(down_proj)
-                _quack_run_role(
-                    "bwd_dw2",
-                    grad_out.transpose(0, 1),
-                    h_weighted.transpose(0, 1),
-                    dw2.transpose(-2, -1),
-                    cu_seqlens_k=cu_seqlens,
-                    a_idx=sorted_token_idx,
-                )
-            del h_weighted
-
-            if needs_w1:
-                dw1 = torch.empty_like(gate_up_proj)
-                _quack_run_role(
-                    "bwd_dw1",
-                    recv_x.transpose(0, 1),
-                    dz.transpose(0, 1),
-                    dw1,
-                    cu_seqlens_k=cu_seqlens,
-                    a_idx=sorted_token_idx,
-                )
-
-            if needs_x:
-                dx_sorted = torch.empty((n_sorted, recv_x.shape[-1]), device=recv_x.device, dtype=dz.dtype)
-                _quack_run_role("bwd_dx", dz, gate_up_proj, dx_sorted, cu_seqlens_m=cu_seqlens)
-                del dz
-                dx = gather_reduce_rows(dx_sorted, inv_map).to(recv_x.dtype)
-                del dx_sorted
-
-            return dx, dw1, dw2, None, None, dw, None, None
-
-        offs_i32 = offs_or_cu
+        # Quack TMA loads need contiguous grads; grouped_mm only needs valid strides (materialize broadcast grads
+        # from e.g. .sum().backward() while leaving DeepEP row-strided buffers in place).
         grad_out = grad_out.to(down_proj.dtype)
-        # Materialize broadcast gradients (e.g. .sum().backward()) while leaving DeepEP row-strided buffers in place.
-        if grad_out.stride(-1) != 1 or any(stride == 0 for stride in grad_out.stride()):
-            grad_out = grad_out.contiguous()
-
-        dy_gathered = grad_out.index_select(0, sorted_token_idx)
+        grad_out = grad_out.contiguous() if use_quack else materialize_valid_strides(grad_out)
+        mm = functools.partial(_backend_mm, use_quack, offs=offs_i32, cu_seqlens=cu_seqlens)
+        wgrad = functools.partial(_backend_wgrad, use_quack, offs=offs_i32, cu_seqlens=cu_seqlens)
+        dy = grad_out if use_quack else grad_out.index_select(0, sorted_token_idx)
 
         if needs_upstream or needs_w:
-            dh_unweighted = _grouped_mm_forward(dy_gathered, down_proj.transpose(-2, -1), offs_i32)
-            dz, h_weighted, grad_w = _sonic_glu_bwd_grad_w(
+            dh_unweighted = mm("bwd_dh", dy, down_proj, transpose_b=True, idx_i32=idx_i32)
+            if not use_quack and not needs_w2:
+                del dy
+            dz, h_weighted, dw = _sonic_glu_bwd_grad_w(
                 z,
                 dh_unweighted,
                 sorted_weights,
@@ -761,26 +694,27 @@ class _SonicMoEFunction(torch.autograd.Function):
                 compute_grad_w=needs_w,
                 compute_h_weighted=needs_w2,
                 compute_dz=needs_upstream,
+                pad_ragged=use_quack,
             )
             del dh_unweighted
-            if needs_w:
-                dw = grad_w
         else:
-            # Only W2 needs a gradient: skip the W2^T GEMM and weight h directly.
-            h_weighted = combine.packed(z) * sorted_weights.unsqueeze(-1).to(z.dtype)
+            # Only W2 needs a gradient: skip the W2^T GEMM and weight h directly, in place on the GLU output
+            # (ragged-padded on the Quack path so the varlen_k loads stay in mapped memory).
+            h_weighted = _sonic_glu_fwd(z, combine, pad_ragged=use_quack)
+            h_weighted.mul_(sorted_weights.unsqueeze(-1).to(z.dtype))
             dz = None
 
         if needs_w2:
-            dw2 = _grouped_mm_wgrad(h_weighted, dy_gathered, offs_i32)
-        del dy_gathered, h_weighted
+            dw2 = wgrad("bwd_dw2", h_weighted, dy, gather_g_i32=idx_i32)
+            if not use_quack:
+                del dy
+        del h_weighted
 
         if needs_w1:
-            x_sorted = recv_x.index_select(0, sorted_token_idx)
-            dw1 = _grouped_mm_wgrad(x_sorted, dz, offs_i32)
-            del x_sorted
+            dw1 = wgrad("bwd_dw1", recv_x, dz, gather_a_long=sorted_token_idx, gather_a_i32=idx_i32)
 
         if needs_x:
-            dx_sorted = _grouped_mm_forward(dz, gate_up_proj.transpose(-2, -1), offs_i32)
+            dx_sorted = mm("bwd_dx", dz, gate_up_proj, transpose_b=True)
             del dz
             dx = gather_reduce_rows(dx_sorted, inv_map).to(recv_x.dtype)
             del dx_sorted
@@ -830,22 +764,42 @@ def warm_sonic_moe_kernels(
     combine: GluCombine,
     device: torch.device,
     dtype: torch.dtype,
+    *,
+    gate_up_proj: torch.Tensor | None = None,
+    down_proj: torch.Tensor | None = None,
 ) -> None:
     """Precompile every SonicMoE forward and backward kernel before the first DeepEP dispatch so no rank compiles
     mid-step. Covers small- and large-tile grouped GEMMs and DeepEP-strided gradients; the GLU backward output flags
     are runtime arguments, so the single compiled binary also serves frozen-expert runs."""
-    if device.type != "cuda" or not is_sonic_moe_supported(device, dtype, combine):
+    if not is_sonic_moe_supported(device, dtype, combine):
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (experts_per_rank, hidden, intermediate, top_k, combine, dev_idx, dtype)
+    if key in _warmed_keys:
         return
     with (
         torch.inference_mode(False),
         torch.enable_grad(),
         torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
     ):
-        gate_up_w = torch.zeros(
-            (experts_per_rank, hidden, 2 * intermediate), device=device, dtype=dtype, requires_grad=True
+        gate_up_w = (
+            gate_up_proj.detach().to(device=device, dtype=dtype).requires_grad_(True)
+            if gate_up_proj is not None
+            else torch.zeros(
+                (experts_per_rank, hidden, 2 * intermediate), device=device, dtype=dtype, requires_grad=True
+            )
         )
-        down_w = torch.zeros((experts_per_rank, intermediate, hidden), device=device, dtype=dtype, requires_grad=True)
-        for rows_per_expert in (_WARMUP_ROWS_SMALL, _WARMUP_ROWS_LARGE):
+        down_w = (
+            down_proj.detach().to(device=device, dtype=dtype).requires_grad_(True)
+            if down_proj is not None
+            else torch.zeros((experts_per_rank, intermediate, hidden), device=device, dtype=dtype, requires_grad=True)
+        )
+        probe = torch.zeros((max(2, experts_per_rank), hidden), device=device, dtype=dtype)
+        use_quack = _uses_quack_gather(probe, gate_up_w, down_w)
+        # Quack plans are shape-independent, so 1 row/expert + explicit tier_override warms every tile tier without
+        # allocating a 257-row activation buffer; F.grouped_mm needs both sides of GROUPED_MM_SMALL_TILE_DIM (128).
+        sweep = (_WARMUP_ROWS_SMALL,) if use_quack else (_WARMUP_ROWS_SMALL, _WARMUP_ROWS_GROUPED_MM_LARGE)
+        for rows_per_expert in sweep:
             n_sorted = experts_per_rank * rows_per_expert
             n_tokens = max(1, (n_sorted + top_k - 1) // top_k)
             sorted_token_idx = (torch.arange(n_sorted, device=device, dtype=torch.long) // top_k).clamp(
@@ -860,19 +814,30 @@ def warm_sonic_moe_kernels(
             torch.autograd.grad(
                 out, [recv_x, gate_up_w, down_w, weights], grad_outputs=strided_grad, allow_unused=True
             )
-        # Precompile the very-large-M fwd_w1 tier (sw=1) using a tiny tensor since Quack plans are shape-independent.
-        if _use_quack_gather(recv_x, gate_up_w, down_w):
-            small_cu = _make_cu_seqlens(
+        if use_quack:
+            small_cu = _build_cu_seqlens(
                 torch.arange(1, experts_per_rank + 1, device=device, dtype=torch.int32) * _WARMUP_ROWS_SMALL
             )
-            small_idx = _make_padded_a_idx(torch.zeros((experts_per_rank,), device=device, dtype=torch.long))
+            small_idx = _build_padded_a_idx(torch.zeros((experts_per_rank,), device=device, dtype=torch.long))
             small_z = torch.empty((experts_per_rank, 2 * intermediate), device=device, dtype=dtype)
+            small_dh = torch.empty((experts_per_rank, intermediate), device=device, dtype=dtype)
+            for tier in (0, 2):
+                _quack_run_role(
+                    "fwd_w1",
+                    probe,
+                    gate_up_w.transpose(-2, -1),
+                    small_z,
+                    cu_seqlens_m=small_cu,
+                    a_idx=small_idx,
+                    tier_override=tier,
+                )
             _quack_run_role(
-                "fwd_w1",
-                torch.zeros((max(2, experts_per_rank), hidden), device=device, dtype=dtype),
-                gate_up_w.transpose(-2, -1),
-                small_z,
+                "bwd_dh",
+                probe,
+                down_w,
+                small_dh,
                 cu_seqlens_m=small_cu,
                 a_idx=small_idx,
-                tier_override=2,
+                tier_override=0,
             )
+    _warmed_keys.add(key)

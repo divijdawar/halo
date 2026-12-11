@@ -184,6 +184,8 @@ class EPExpertComputeMixin:
                             self._fused_glu_mul,
                             device,
                             dtype,
+                            gate_up_proj=self.gate_up_proj,
+                            down_proj=self.down_proj,
                         )
                     else:
                         self._warm_expert_gemm(device, dtype, hidden)
@@ -250,7 +252,7 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
-    def _sonic_moe_eligible(self) -> bool:
+    def _is_sonic_moe_eligible(self) -> bool:
         """Whether this layer's static layout and family overrides admit the SonicMoE memory-efficient FFN path."""
         cls = type(self)
         return (
@@ -270,7 +272,7 @@ class EPExpertComputeMixin:
 
     def _uses_sonic_moe(self, device: torch.device, output_dtype: torch.dtype) -> bool:
         """Whether this layer runs ``sonic_moe_ffn`` on ``(device, output_dtype)``."""
-        return self._sonic_moe_eligible() and is_sonic_moe_supported(device, output_dtype, self._fused_glu_mul)
+        return self._is_sonic_moe_eligible() and is_sonic_moe_supported(device, output_dtype, self._fused_glu_mul)
 
     def _compute_experts_grouped(
         self,
@@ -288,17 +290,16 @@ class EPExpertComputeMixin:
             sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
                 experts, weights, self.experts_per_rank, counts
             )
-            with torch.amp.autocast("cuda", dtype=output_dtype):
-                return sonic_moe_ffn(
-                    tokens.to(output_dtype),
-                    self.gate_up_proj.to(output_dtype),
-                    self.down_proj.to(output_dtype),
-                    offs,
-                    sorted_token_idx,
-                    sorted_weights.to(output_dtype),
-                    inv_map,
-                    self._fused_glu_mul,
-                )
+            return sonic_moe_ffn(
+                tokens.to(output_dtype),
+                self.gate_up_proj.to(output_dtype),
+                self.down_proj.to(output_dtype),
+                offs,
+                sorted_token_idx,
+                sorted_weights,
+                inv_map,
+                self._fused_glu_mul,
+            )
 
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)

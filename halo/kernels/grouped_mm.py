@@ -13,15 +13,20 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 GROUPED_MM_SMALL_TILE_DIM = 128
 
 
+def materialize_valid_strides(tensor: torch.Tensor) -> torch.Tensor:
+    """SM100+ ``F.grouped_mm`` rejects zero-stride broadcasts and non-unit trailing strides; copy those. A 0-element
+    broadcast keeps its empty shape (``contiguous()`` would keep its [0, 0] strides, and the kernel validates
+    strides even at M == 0, which an EP rank routed zero tokens reaches)."""
+    if tensor.stride(-1) != 1 or any(stride == 0 for stride in tensor.stride()):
+        if tensor.numel() == 0:
+            return torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+        return tensor.contiguous()
+    return tensor
+
+
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
     """``grad_output`` and the operands must already share a dtype, as mixed-dtype ``grouped_mm`` raises."""
-    if any(s == 0 for s in grad_output.stride()):
-        if grad_output.numel() == 0:
-            # ``contiguous()`` keeps a 0-element broadcast grad's [0, 0] strides, and the kernel validates strides even
-            # at M == 0, which an EP rank routed zero tokens reaches.
-            grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
-        else:
-            grad_output = grad_output.contiguous()
+    grad_output = materialize_valid_strides(grad_output)
     grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
     grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
     return grad_a, grad_b

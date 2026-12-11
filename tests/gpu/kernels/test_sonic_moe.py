@@ -4,13 +4,12 @@ zero mid-step Triton recompiles after warmup, and peak activation-memory savings
 """
 
 import torch
-import torch.nn.functional as F
 
 from halo.hardware import supports_grouped_mm
 from halo.kernels import sonic_moe
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map
 from halo.kernels.sonic_moe import sonic_moe_ffn, warm_sonic_moe_kernels
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -127,6 +126,14 @@ def test_all_activations_and_dtypes():
             _check_against_fp64(24, counts, 256, 128, 4, combine, dtype, max_tol, fro_tol, seed=10 + idx)
 
 
+def test_multi_tile_intermediate_matches_fp64():
+    """Intermediate width beyond ``_BLOCK_I_MAX`` (the looped multi-tile GLU backward, including non-power-of-2 tail
+    masking at ``intermediate=1536``) matches the fp64 reference."""
+    counts = (13, 0, 29, 7)
+    for idx, combine in enumerate((GluCombine.gelu_tanh(), GluCombine.silu())):
+        _check_against_fp64(24, counts, 256, 1536, 4, combine, torch.bfloat16, 4e-2, 2e-2, seed=30 + idx)
+
+
 def test_strided_and_broadcast_grads():
     counts = (19, 0, 27, 13)
     _check_against_fp64(
@@ -194,6 +201,7 @@ def test_warmup_prevents_mid_step_triton_compiles():
     device = torch.device("cuda")
     kernel.device_caches.clear()
     sonic_moe._quack_plan_cache.clear()
+    sonic_moe._warmed_keys.clear()
     warm_sonic_moe_kernels(4, 256, 128, 4, combine, device, torch.bfloat16)
     warm_count = len(kernel.device_caches[torch.cuda.current_device()][0])
     assert warm_count > 0
@@ -290,7 +298,7 @@ def test_peak_activation_memory_savings_gemma4_ep2():
 
 def test_large_unbalanced_gemma4_ep2_65k_sorted():
     """Large unbalanced DeepEP regime (n_sorted >= 65536 with empty, 1-token, and non-tile-multiple experts) runs
-    fwd+bwd cleanly without MMU faults, produces gradients matching the ``F.grouped_mm`` reference (the average
+    fwd+bwd cleanly without MMU faults, produces gradients matching the ``grouped_mm`` baseline reference (the average
     expert crosses the large-gather tier threshold here), and exact zeros on empty experts."""
     device, dtype = torch.device("cuda"), torch.bfloat16
     experts, hidden, intermediate, top_k = 64, 2816, 704, 8
@@ -320,7 +328,7 @@ def test_large_unbalanced_gemma4_ep2_65k_sorted():
         assert w1.grad[empty_idx].abs().max().item() == 0.0
         assert w2.grad[empty_idx].abs().max().item() == 0.0
 
-    # Accuracy vs the F.grouped_mm reference path: at ~65k sorted rows the average expert crosses
+    # Accuracy vs the grouped_mm baseline path: at ~65k sorted rows the average expert crosses
     # _QUACK_LARGE_GATHER_THRESHOLD, so fwd_w1 runs the tier-2 (swizzle=1) Quack plan; a silent tier bug must
     # fail here on values, not merely stay finite. Tolerance is the suite's bf16 frobenius bound vs fp64.
     combine = GluCombine.gelu_tanh()
@@ -328,10 +336,10 @@ def test_large_unbalanced_gemma4_ep2_65k_sorted():
     w1r = w1.detach().clone().requires_grad_(True)
     w2r = w2.detach().clone().requires_grad_(True)
     sr = s.detach().clone().requires_grad_(True)
-    offs_i32 = offs.to(torch.int32)
-    z_ref = F.grouped_mm(xr.index_select(0, sorted_token_idx), w1r, offs=offs_i32)
-    y_ref = F.grouped_mm(combine.packed(z_ref), w2r, offs=offs_i32)
-    ref_out = gather_reduce_rows(y_ref, inv_map, sr)
+    sorted_xr = MoEGatherPermute.apply(xr, sorted_token_idx, inv_map)
+    z_ref = expert_gemm(sorted_xr, w1r, offs=offs)
+    y_ref = expert_gemm(combine.packed(z_ref), w2r, offs=offs)
+    ref_out = MoEWeightedUnpermute.apply(y_ref.contiguous(), sr, sorted_token_idx, inv_map)
     ref_out.backward(grad)
     for name, got, want in (
         ("out", out, ref_out),
@@ -344,6 +352,44 @@ def test_large_unbalanced_gemma4_ep2_65k_sorted():
         assert err < 2e-2, f"{name}: fro rel err {err:.4f} vs grouped_mm reference in the 65k tier-2 regime"
 
 
+def test_determinism_and_dirty_allocator_empty_experts():
+    """Rotating empty experts under dirty-allocator memory (``fill_uninitialized_memory``) must still receive exact
+    zero weight gradients, and repeated deterministic runs must match bit-for-bit."""
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    prev_fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.use_deterministic_algorithms(True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        gen = torch.Generator(device=device).manual_seed(77)
+        x0 = (torch.randn((24, 256), generator=gen, device=device, dtype=dtype) * 0.25).contiguous()
+        w1_0 = (torch.randn((4, 256, 256), generator=gen, device=device, dtype=dtype) * 0.1).contiguous()
+        w2_0 = (torch.randn((4, 128, 256), generator=gen, device=device, dtype=dtype) * 0.1).contiguous()
+        grad = torch.randn((24, 256), generator=gen, device=device, dtype=dtype)
+        combine = GluCombine.gelu_tanh()
+
+        # Step 1 populates all 4 experts; step 2 rotates experts 0 and 2 to empty so reused allocator blocks are dirty.
+        for step_idx, counts in enumerate(((12, 16, 10, 14), (0, 20, 0, 18))):
+            sorted_token_idx, offs, inv_map = _routing_from_counts(counts, 24, 4, seed=80 + step_idx)
+            s0 = torch.rand((sum(counts),), generator=gen, device=device, dtype=dtype)
+            results = []
+            for _ in range(2):
+                x, w1, w2, s = (t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0, s0))
+                out = sonic_moe_ffn(x, w1, w2, offs, sorted_token_idx, s, inv_map, combine)
+                out.backward(grad)
+                results.append((out, x.grad, w1.grad, w2.grad, s.grad))
+            for expert, count in enumerate(counts):
+                if count == 0:
+                    assert results[0][2][expert].abs().max().item() == 0.0
+                    assert results[0][3][expert].abs().max().item() == 0.0
+            for label, first, second in zip(("out", "dx", "dw1", "dw2", "ds"), results[0], results[1], strict=True):
+                assert torch.equal(first, second), f"step {step_idx} {label}: non-deterministic across repeats"
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+
+
 @gpu_test_main(exact_world_size=1, prefix="sonic_moe", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -351,12 +397,18 @@ def run(ctx) -> dict:
         return {"checks": checks, "skipped": "grouped_mm requires SM90+"}
     record_check(checks, "gemma4_shape_bf16_matches_fp64", test_gemma4_shape_bf16_matches_fp64)
     record_check(checks, "all_activations_and_dtypes", test_all_activations_and_dtypes)
+    record_check(checks, "multi_tile_intermediate_matches_fp64", test_multi_tile_intermediate_matches_fp64)
     record_check(checks, "strided_and_broadcast_grads", test_strided_and_broadcast_grads)
     record_check(checks, "empty_dispatch", test_empty_dispatch)
     record_check(checks, "frozen_input_subsets", test_frozen_input_subsets)
     record_check(checks, "warmup_prevents_mid_step_triton_compiles", test_warmup_prevents_mid_step_triton_compiles)
     record_check(checks, "peak_activation_memory_savings_gemma4_ep2", test_peak_activation_memory_savings_gemma4_ep2)
     record_check(checks, "large_unbalanced_gemma4_ep2_65k_sorted", test_large_unbalanced_gemma4_ep2_65k_sorted)
+    record_check(
+        checks,
+        "determinism_and_dirty_allocator_empty_experts",
+        test_determinism_and_dirty_allocator_empty_experts,
+    )
     return {"checks": checks}
 
 

@@ -20,10 +20,10 @@ from halo.kernels.sonic_moe import (
     _QUACK_TILE_M,
     _QUACK_TILE_N,
     _alloc_ragged_rows,
-    _make_cu_seqlens,
-    _make_padded_a_idx,
+    _build_cu_seqlens,
+    _build_padded_a_idx,
     _quack_run_role,
-    _use_quack_gather,
+    _uses_quack_gather,
     is_sonic_moe_supported,
     sonic_moe_enabled,
     sonic_moe_ffn,
@@ -222,52 +222,52 @@ def _make_eligible_layer(cls=EPExpertComputeMixin):
 def test_ep_expert_compute_sonic_moe_eligibility(monkeypatch):
     monkeypatch.delenv("HALO_SONIC_MOE", raising=False)
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
-    assert _make_eligible_layer()._sonic_moe_eligible() is True
+    assert _make_eligible_layer()._is_sonic_moe_eligible() is True
 
     monkeypatch.setenv("HALO_SONIC_MOE", "0")
-    assert _make_eligible_layer()._sonic_moe_eligible() is False
+    assert _make_eligible_layer()._is_sonic_moe_eligible() is False
     monkeypatch.delenv("HALO_SONIC_MOE", raising=False)
 
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", False)
-    assert _make_eligible_layer()._sonic_moe_eligible() is False
+    assert _make_eligible_layer()._is_sonic_moe_eligible() is False
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
 
     no_grouped = _make_eligible_layer()
     no_grouped._use_grouped_mm = False
-    assert no_grouped._sonic_moe_eligible() is False
+    assert no_grouped._is_sonic_moe_eligible() is False
 
     separate_glu = _make_eligible_layer()
     del separate_glu.gate_up_proj
-    assert separate_glu._sonic_moe_eligible() is False
+    assert separate_glu._is_sonic_moe_eligible() is False
 
     lowp_layer = _make_eligible_layer()
     lowp_layer._lowp = SimpleNamespace(enabled=True)
-    assert lowp_layer._sonic_moe_eligible() is False
+    assert lowp_layer._is_sonic_moe_eligible() is False
 
     lora_layer = _make_eligible_layer()
     lora_layer._expert_lora_attrs = frozenset({"gate_up_proj"})
-    assert lora_layer._sonic_moe_eligible() is False
+    assert lora_layer._is_sonic_moe_eligible() is False
 
     biased_layer = _make_eligible_layer()
     biased_layer.gate_up_proj_bias = torch.empty(0)
-    assert biased_layer._sonic_moe_eligible() is False
+    assert biased_layer._is_sonic_moe_eligible() is False
 
     no_combine = _make_eligible_layer()
     no_combine._fused_glu_mul = None
-    assert no_combine._sonic_moe_eligible() is False
+    assert no_combine._is_sonic_moe_eligible() is False
 
     for method in ("_grouped_expert_ffn", "_glu_ffn", "_expert_base_proj", "_expert_proj"):
         sub_cls = type(f"Override_{method}", (EPExpertComputeMixin,), {method: lambda self, *a, **kw: None})
-        assert _make_eligible_layer(sub_cls)._sonic_moe_eligible() is False
+        assert _make_eligible_layer(sub_cls)._is_sonic_moe_eligible() is False
 
 
 def test_quack_gather_predicate_and_cu_seqlens():
     offs = torch.tensor([3, 3, 10, 15], dtype=torch.int32)
-    cu = _make_cu_seqlens(offs)
+    cu = _build_cu_seqlens(offs)
     assert cu.dtype == torch.int32 and cu.tolist() == [0, 3, 3, 10, 15]
 
     idx = torch.tensor([2, 0, 5, 1], dtype=torch.long)
-    padded = _make_padded_a_idx(idx)
+    padded = _build_padded_a_idx(idx)
     assert padded.dtype == torch.int32 and padded.shape == (4,) and padded.is_contiguous()
     assert padded.tolist() == [2, 0, 5, 1]
     assert padded.untyped_storage().nbytes() >= (4 + _QUACK_TILE_M) * 4
@@ -275,7 +275,7 @@ def test_quack_gather_predicate_and_cu_seqlens():
     x_cpu = torch.empty((4, 16), dtype=torch.bfloat16)
     w1_cpu = torch.empty((2, 16, 32), dtype=torch.bfloat16)
     w2_cpu = torch.empty((2, 16, 16), dtype=torch.bfloat16)
-    assert _use_quack_gather(x_cpu, w1_cpu, w2_cpu) is False
+    assert _uses_quack_gather(x_cpu, w1_cpu, w2_cpu) is False
 
     fake_x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:0"), shape=(4, 16))
     fake_w1 = SimpleNamespace(shape=(2, 16, 32))
@@ -284,19 +284,19 @@ def test_quack_gather_predicate_and_cu_seqlens():
         patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(10, 0)),
         patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=(object(), object())),
     ):
-        assert _use_quack_gather(fake_x, fake_w1, fake_w2) is True
+        assert _uses_quack_gather(fake_x, fake_w1, fake_w2) is True
         unaligned_x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:0"), shape=(4, 12))
-        assert _use_quack_gather(unaligned_x, fake_w1, fake_w2) is False
+        assert _uses_quack_gather(unaligned_x, fake_w1, fake_w2) is False
     with (
         patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(9, 0)),
         patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=(object(), object())),
     ):
-        assert _use_quack_gather(fake_x, fake_w1, fake_w2) is False
+        assert _uses_quack_gather(fake_x, fake_w1, fake_w2) is False
     with (
         patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(10, 0)),
         patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=None),
     ):
-        assert _use_quack_gather(fake_x, fake_w1, fake_w2) is False
+        assert _uses_quack_gather(fake_x, fake_w1, fake_w2) is False
 
 
 def test_quack_run_role_reuses_plan_across_varying_shapes(monkeypatch):

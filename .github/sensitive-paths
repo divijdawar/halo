@@ -18,6 +18,7 @@ halo/subclass_registry.py
 halo/kernels/moe_permute.py
 halo/kernels/moe_route_sort.py
 halo/kernels/fused_glu.py
+halo/kernels/sonic_moe.py
 halo/kernels/lowp/spec.py
 halo/kernels/logprobs.py
 halo/kernels/head_logprobs.py
