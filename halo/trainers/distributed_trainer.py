@@ -1,6 +1,7 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import contextlib
 import logging
 from typing import Any, ClassVar, Literal
 
@@ -15,7 +16,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.fsdp import reshard_fsdp2_modules, set_fsdp2_skip_grad_presence_agreement
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -46,6 +47,7 @@ from halo.models.introspection.config_access import (
     snapshot_config_fields,
 )
 from halo.models.introspection.context_window import bounded_row_length
+from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
@@ -54,6 +56,7 @@ from halo.optimizers.registry import (
     optim_name,
 )
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_consensus
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
@@ -107,6 +110,38 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
+
+# Tokenized text-only dataset columns: when every rank's train_dataset carries only columns in this set, no batch can
+# reach a multimodal tower, so FSDP2's per-backward grad-presence agreement all-reduce and host sync can be skipped.
+_TEXT_ONLY_DATASET_COLUMNS = frozenset(
+    {
+        "input_ids",
+        "attention_mask",
+        "labels",
+        "loss_mask",
+        "position_ids",
+        "assistant_masks",
+        "completion_mask",
+        "length",
+        "seq_lengths",
+        "seq_lens",
+        "cu_seqlens",
+        "text",
+        "row",
+    }
+)
+_MEDIA_BATCH_KEYS = (
+    "pixel_values",
+    "pixel_values_videos",
+    "input_features",
+    "input_features_mask",
+    "image_grid_thw",
+    "image_grid_hw",
+    "video_grid_thw",
+    "image_position_ids",
+    "audio_values",
+    "mm_token_type_ids",
+)
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -302,6 +337,9 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        self._top_level_model_of = (None, None)
+        self._train_mode_verified_model = None
+        self._fsdp_skip_grad_agreement = False
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -535,6 +573,8 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._top_level_model_of = (None, None)
+        self._train_mode_verified_model = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -559,7 +599,23 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+            self._configure_fsdp_grad_presence_agreement()
         self._apply_torch_compile()
+        self._top_level_model_of = (None, None)
+        self._train_mode_verified_model = None
+
+    def _configure_fsdp_grad_presence_agreement(self) -> None:
+        """COLLECTIVE on multimodal models: skip FSDP2's per-backward ``_agree_unsharded_grad_presence`` host sync
+        when every rank's ``train_dataset`` carries only tokenized text columns (no media inputs possible)."""
+        if not config_declares_multimodality(getattr(self._top_level_model(), "config", None)):
+            self._fsdp_skip_grad_agreement = False
+            return
+        train_dataset = getattr(self, "train_dataset", None)
+        cols = getattr(train_dataset, "column_names", None)
+        local_text_only = isinstance(cols, (list, tuple)) and bool(cols) and set(cols) <= _TEXT_ONLY_DATASET_COLUMNS
+        skip = rank_consensus(local_text_only).all_ok
+        set_fsdp2_skip_grad_presence_agreement(self.model, skip)
+        self._fsdp_skip_grad_agreement = skip
 
     def _move_model_to_device(self, model, device):
         verify_no_meta_tensors(model)
@@ -574,8 +630,13 @@ class DistributedTrainerMixin(
         return model
 
     def _top_level_model(self) -> nn.Module:
-        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
+        Memoized per ``self.model`` object so hot-path step hooks avoid accelerate's recursive tree walk."""
+        cached_model, unwrapped = getattr(self, "_top_level_model_of", (None, None))
+        if cached_model is not self.model:
+            unwrapped = unwrap_framework_wrappers(self.model)
+            self._top_level_model_of = (self.model, unwrapped)
+        return unwrapped
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or
@@ -613,9 +674,44 @@ class DistributedTrainerMixin(
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    @contextlib.contextmanager
+    def _skip_redundant_train_walk(self, model: nn.Module):
+        """Skip ``transformers.Trainer.training_step``'s per-microbatch recursive ``model.train()`` walk once
+        ``model`` has already transitioned into training mode and stayed there."""
+        if getattr(self, "_train_mode_verified_model", None) is not model or not model.training:
+            yield
+            if model.training:
+                self._train_mode_verified_model = model
+            return
+        had_instance_attr = "train" in model.__dict__
+        prev_attr = model.__dict__.get("train")
+        orig_train = model.train
+
+        def guarded_train(mode: bool = True):
+            if mode and model.training:
+                return model
+            self._train_mode_verified_model = None
+            return orig_train(mode)
+
+        model.__dict__["train"] = guarded_train
+        try:
+            yield
+        finally:
+            if had_instance_attr:
+                model.__dict__["train"] = prev_attr
+            else:
+                model.__dict__.pop("train", None)
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        if getattr(self, "_fsdp_skip_grad_agreement", False) and any(
+            inputs.get(key) is not None for key in _MEDIA_BATCH_KEYS
+        ):
+            raise RuntimeError(
+                "A batch carried media inputs after FSDP2 skipped multimodal grad-presence agreement on a "
+                "text-only dataset schema. Expose the media columns on train_dataset so every rank agrees."
+            )
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
@@ -627,7 +723,8 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            with self._skip_redundant_train_walk(model):
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -660,6 +757,7 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        self._train_mode_verified_model = None
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)

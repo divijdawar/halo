@@ -290,7 +290,21 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
         for fsdp_param in trainable
     ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+    if group.device.type == "cuda":
+        # Reuse a pinned host buffer + device buffer so the H2D copy never triggers a pageable cudaStreamSynchronize.
+        bufs = getattr(group, "_halo_grad_presence_bufs", None)
+        n = len(local)
+        if bufs is None or bufs[0].numel() != n or bufs[1].device != group.device:
+            host = torch.empty(n, dtype=torch.uint8, pin_memory=True)
+            dev = torch.empty(n, dtype=torch.uint8, device=group.device)
+            group._halo_grad_presence_bufs = (host, dev)
+        else:
+            host, dev = bufs
+        host.copy_(torch.tensor(local, dtype=torch.uint8))
+        dev.copy_(host, non_blocking=True)
+        present = dev
+    else:
+        present = torch.tensor(local, dtype=torch.uint8, device=group.device)
     # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
     if isinstance(group.mesh_info, FSDPMeshInfo):
         dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
@@ -306,6 +320,12 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
             fsdp_param.to_accumulated_grad_if_needed()
 
 
+def set_fsdp2_skip_grad_presence_agreement(model: nn.Module, skip: bool) -> None:
+    """Bypass the per-backward multimodal grad-presence agreement when every rank trains on text-only rows."""
+    for group in fsdp2_param_groups(model):
+        group._halo_skip_grad_presence_agreement = skip
+
+
 def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     """On a composite's embedding and root groups, the ones holding what only an image row reaches."""
     group = module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
@@ -316,7 +336,11 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     def agreeing_post_backward(*unused) -> None:
         # Both flags are rank-uniform, so every rank enters together: a backward leaves a group resharded or, held
         # gathered, still gathered everywhere, and an accumulating one reduces nothing yet.
-        if group.reduce_grads and group.is_unsharded:
+        if (
+            group.reduce_grads
+            and group.is_unsharded
+            and not getattr(group, "_halo_skip_grad_presence_agreement", False)
+        ):
             _agree_unsharded_grad_presence(group)
         post_backward(*unused)
 

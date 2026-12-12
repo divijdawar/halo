@@ -172,18 +172,7 @@ class GradientClippingMixin:
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
             )
         elif self._fsdp_wrapped:
-            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
-            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+            group = self._resolve_fsdp_norm_group()
             dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
             total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
@@ -250,6 +239,24 @@ class GradientClippingMixin:
             dist.all_reduce(tp2d_sq, op=dist.ReduceOp.SUM, group=self._pp_stage_group)
             dist.all_reduce(dp_sq, op=dist.ReduceOp.SUM, group=group)
         return tp1d_sq + tp2d_sq + dp_sq
+
+    def _resolve_fsdp_norm_group(self) -> dist.ProcessGroup | None:
+        """Process group that tiles the non-expert FSDP shards, memoized in ``_param_id_caches`` so step-time
+        clipping skips walking every parameter of the unwrapped model."""
+        caches = getattr(self, "_param_id_caches", None)
+        if caches is not None and "fsdp_norm_group" in caches:
+            return caches["fsdp_norm_group"]
+        # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
+        # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
+        expert_ids = self._get_sharded_expert_param_ids()
+        sharded = next(
+            (p for p in self._top_level_model().parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+            None,
+        )
+        group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+        if caches is not None:
+            caches["fsdp_norm_group"] = group
+        return group
 
     @staticmethod
     def _fsdp_shard_group(mesh) -> dist.ProcessGroup:
