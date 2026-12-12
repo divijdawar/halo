@@ -250,23 +250,38 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
             t.grad = None
         return errs
 
-    calls = []
-    matmul_path = _counting(sdpa_flex_sliding._matmul_global_attention, calls)
-    with patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path):
+    chunked_calls, matmul_calls = [], []
+    with patch.object(
+        sdpa_flex_sliding,
+        "chunked_global_attention",
+        _counting(sdpa_flex_sliding.chunked_global_attention, chunked_calls),
+    ):
+        chunked = errors(
+            sdpa_flex_sliding.flex_sliding_attention(
+                causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
+            )[0]
+        )
+    assert chunked_calls == [1], "the default bf16 call must take chunked global attention"
+    matmul_path = _counting(sdpa_flex_sliding._matmul_global_attention, matmul_calls)
+    with (
+        patch.dict(os.environ, {"HALO_CHUNKED_GLOBAL_ATTENTION": "0"}),
+        patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path),
+    ):
         matmul = errors(
             sdpa_flex_sliding.flex_sliding_attention(
                 causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
             )[0]
         )
-    assert calls == [1], "the call must take the matmul path"
+    assert matmul_calls == [1], "the opt-out call must take the matmul path"
     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
         sdpa = errors(
             torch.nn.functional.scaled_dot_product_attention(
                 q, k.repeat_interleave(group, 1), v.repeat_interleave(group, 1), is_causal=True, scale=1.0
             ).transpose(1, 2)
         )
-    for name, got, floor in zip(("output", "query grad", "key grad", "value grad"), matmul, sdpa, strict=True):
-        assert got <= 1.5 * floor, f"{name}: matmul error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
+    for path_name, path_errs in (("chunked", chunked), ("matmul", matmul)):
+        for name, got, floor in zip(("output", "query grad", "key grad", "value grad"), path_errs, sdpa, strict=True):
+            assert got <= 1.5 * floor, f"{path_name} {name}: error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
 
 
 def test_global_matmul_saves_the_budgeted_bytes():
@@ -342,11 +357,35 @@ def test_global_score_gemm_follows_autocast():
         seen.append({t.dtype for t in inputs})
         return real(*inputs)
 
-    with patch.object(sdpa_flex_sliding._Fp32ScoreMatmul, "apply", spy):
+    with (
+        patch.dict(os.environ, {"HALO_CHUNKED_GLOBAL_ATTENTION": "0"}),
+        patch.object(sdpa_flex_sliding._Fp32ScoreMatmul, "apply", spy),
+    ):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             sdpa_flex_sliding.flex_sliding_attention(causal_attention(4, 2, 512), q, k, k, None, scaling=1.0)
         sdpa_flex_sliding.flex_sliding_attention(causal_attention(4, 2, 512), q, k, k, None, scaling=1.0)
     assert seen == [{torch.bfloat16}, {torch.float32}], seen
+
+    chunked_calls, seen_default = [], []
+    with (
+        patch.object(
+            sdpa_flex_sliding,
+            "chunked_global_attention",
+            _counting(sdpa_flex_sliding.chunked_global_attention, chunked_calls),
+        ),
+        patch.object(
+            sdpa_flex_sliding._Fp32ScoreMatmul,
+            "apply",
+            lambda *a: seen_default.append({t.dtype for t in a}) or real(*a),
+        ),
+    ):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out_ac, _ = sdpa_flex_sliding.flex_sliding_attention(
+                causal_attention(4, 2, 512), q, k, k, None, scaling=1.0
+            )
+        sdpa_flex_sliding.flex_sliding_attention(causal_attention(4, 2, 512), q, k, k, None, scaling=1.0)
+    assert chunked_calls == [1] and out_ac.dtype == torch.bfloat16
+    assert seen_default == [{torch.float32}], seen_default
 
 
 def test_bidirectional_modules_keep_sdpa():

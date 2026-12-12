@@ -4,6 +4,7 @@ head_dim-512 global layers past the matmul budget on the per-document kernel. Ou
 fp64, documents stay bitwise isolated, and nothing compiles after the warm-up.
 """
 
+import os
 from unittest.mock import patch
 
 import torch
@@ -279,14 +280,14 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
     counters = torch._dynamo.utils.counters
     counters.clear()
     warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
-    calls = []
+    chunked_calls, varlen_calls = [], []
     with (
         patch.object(torch._dynamo.config, "error_on_recompile", True),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
-            sdpa_flex_sliding._VarlenCausalAttention,
-            "apply",
-            _counting(sdpa_flex_sliding._VarlenCausalAttention.apply, calls),
+            sdpa_flex_sliding,
+            "chunked_global_attention",
+            _counting(sdpa_flex_sliding.chunked_global_attention, chunked_calls),
         ),
     ):
         for lengths in ([300, 150, 40], [129, 1, 64], [700, 5]):
@@ -294,7 +295,23 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
             _loss_and_grads(model, batch)
             with torch.no_grad():
                 model(**batch, use_cache=False)
-    assert len(calls) == 3 * 2 * GEMMA4_GLOBAL_LAYERS, "premise: every global layer ran the per-document kernel"
+    assert len(chunked_calls) == 3 * 2 * GEMMA4_GLOBAL_LAYERS, "default bf16 globals must run chunked attention"
+    with (
+        patch.dict(os.environ, {"HALO_CHUNKED_GLOBAL_ATTENTION": "0"}),
+        patch.object(torch._dynamo.config, "error_on_recompile", True),
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(
+            sdpa_flex_sliding._VarlenCausalAttention,
+            "apply",
+            _counting(sdpa_flex_sliding._VarlenCausalAttention.apply, varlen_calls),
+        ),
+    ):
+        for lengths in ([300, 150, 40], [129, 1, 64], [700, 5]):
+            batch = _packed(lengths, GEMMA4_VOCAB)
+            _loss_and_grads(model, batch)
+            with torch.no_grad():
+                model(**batch, use_cache=False)
+    assert len(varlen_calls) == 3 * 2 * GEMMA4_GLOBAL_LAYERS, "opt-out global layers must run the per-document kernel"
     graphs = counters["stats"]["unique_graphs"]
     assert graphs == 2 * len(sdpa_flex_sliding.flex_attention_calls(model)), f"{graphs} compiled graphs"
 
@@ -348,8 +365,27 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
     expected.backward(grad.double())
     expected_grads = (q64.grad, k64.grad, v64.grad)
 
+    chunked_calls = []
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(
+            sdpa_flex_sliding,
+            "chunked_global_attention",
+            _counting(sdpa_flex_sliding.chunked_global_attention, chunked_calls),
+        ),
+    ):
+        out_c, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(group, 1, dim, scale), q, k, v, mask, scaling=scale
+        )
+    assert chunked_calls == [1], "default bf16 wide-head packed call must take chunked global attention"
+    out_c.backward(grad)
+    chunked_errs = _errors(out_c, (q.grad, k.grad, v.grad), expected, expected_grads)
+    for t in (q, k, v):
+        t.grad = None
+
     calls = []
     with (
+        patch.dict(os.environ, {"HALO_CHUNKED_GLOBAL_ATTENTION": "0"}),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
             sdpa_flex_sliding._VarlenCausalAttention,
@@ -360,7 +396,7 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
         out, _ = sdpa_flex_sliding.flex_sliding_attention(
             causal_attention(group, 1, dim, scale), q, k, v, mask, scaling=scale
         )
-    assert calls == [1], "the call must take the per-document kernel"
+    assert calls == [1], "opt-out call must take the per-document kernel"
     out.backward(grad)
     varlen = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
 
@@ -371,8 +407,9 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
         ).transpose(1, 2)
     ref.backward(grad)
     sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
-    for label, got, floor in zip(("output", "dq", "dk", "dv"), varlen, sdpa, strict=True):
-        assert got <= 1.5 * floor + 1e-4, f"{label}: per-document {got:.2e} against SDPA's {floor:.2e}"
+    for path_name, path_errs in (("chunked", chunked_errs), ("per-document", varlen)):
+        for label, got, floor in zip(("output", "dq", "dk", "dv"), path_errs, sdpa, strict=True):
+            assert got <= 1.5 * floor + 1e-4, f"{path_name} {label}: {got:.2e} against SDPA's {floor:.2e}"
 
 
 def test_gemma4_global_documents_are_isolated_bitwise():

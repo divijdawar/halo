@@ -94,6 +94,9 @@ the default.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
+  - `HALO_CHUNKED_GLOBAL_ATTENTION=0`: the chunked cuBLASLt and Triton global
+    attention kernel for wide-head layers inside `sdpa_flex_sliding` (falls
+    back to the budgeted matmul or mem-efficient SDPA path).
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`
   (`1536`).

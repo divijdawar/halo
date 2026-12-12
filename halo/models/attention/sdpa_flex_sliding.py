@@ -1,5 +1,6 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+chunked cuBLASLt + Triton attention (falling back to matmul attention or per-document mem-efficient attention for
+non-half dtypes or opt-out), and the rest on ``sdpa``."""
 
 from __future__ import annotations
 
@@ -12,6 +13,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
+from halo.kernels.chunked_global_attention import (
+    chunked_global_attention,
+    supports_chunked_global_attention,
+    warm_chunked_global_attention_kernels,
+)
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -61,6 +67,7 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_INTERVALS_ATTR = "_flex_sliding_intervals"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -141,6 +148,26 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
         masks.append(interval_block_mask(*intervals, kv_len))
     setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
     return masks or None
+
+
+def row_key_intervals(attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Per-row ``(first, last)`` int32 ``[B, Q]`` key bounds for a boolean ``[B, 1, Q, K]`` mask, or ``None`` when
+    some query's keys are not one contiguous run. Built once per mask tensor."""
+    if hasattr(attention_mask, _INTERVALS_ATTR):
+        return getattr(attention_mask, _INTERVALS_ATTR)
+    firsts, lasts = [], []
+    bounds: tuple[torch.Tensor, torch.Tensor] | None = None
+    for row in attention_mask.to(torch.bool):
+        intervals = key_intervals(row[0])
+        if intervals is None:
+            break
+        firsts.append(intervals[0])
+        lasts.append(intervals[1])
+    else:
+        if firsts:
+            bounds = (torch.stack(firsts), torch.stack(lasts))
+    setattr(attention_mask, _INTERVALS_ATTR, bounds)
+    return bounds
 
 
 def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] | None:
@@ -419,8 +446,9 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    """Mem-efficient-only causal global calls on chunked cuBLASLt + Triton attention (falling back to budgeted matmul
+    or per-document mem-efficient attention for non-half dtypes or opt-out), masked causal calls on FlexAttention,
+    the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -438,6 +466,19 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    if mem_efficient_only and supports_chunked_global_attention(query, key, value):
+        if attention_mask is None:
+            causal = (module.is_causal if is_causal is None else is_causal) and query.shape[-2] > 1
+            return chunked_global_attention(query, key, value, scale, is_causal=causal), None
+        if query.shape[-1] > FLASH_MAX_HEAD_DIM and attention_mask.shape == (
+            query.shape[0],
+            1,
+            query.shape[-2],
+            key.shape[-2],
+        ):
+            bounds = row_key_intervals(attention_mask)
+            if bounds is not None:
+                return chunked_global_attention(query, key, value, scale, is_causal=False, key_bounds=bounds), None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
@@ -463,8 +504,8 @@ def register_flex_sliding_attention() -> str:
         ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, sdpa_mask)
         logger.info(
             f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
-            "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul "
-            "attention or, on packed rows past its budget, per-document mem-efficient attention, the rest on SDPA."
+            "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on chunked "
+            "cuBLASLt + Triton attention (budgeted matmul / per-document fallback), the rest on SDPA."
         )
     return SDPA_FLEX_SLIDING
 
@@ -509,6 +550,8 @@ def warm_flex_sliding_kernels(
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
+    if has_head_dim_beyond_flash(model.config) or not torch.backends.cuda.flash_sdp_enabled():
+        warm_chunked_global_attention_kernels(dtype=dtype, device=device)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return
