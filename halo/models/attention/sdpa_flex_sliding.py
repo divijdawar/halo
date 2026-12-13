@@ -4,6 +4,7 @@ non-half dtypes or opt-out), and the rest on ``sdpa``."""
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import torch
@@ -11,7 +12,7 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag
+from halo.env import env_flag, env_pinned
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.chunked_global_attention import (
     chunked_global_attention,
@@ -20,12 +21,19 @@ from halo.kernels.chunked_global_attention import (
 )
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
+from halo.models.attention.backend_setup import (
+    FA4_BWD_PACK_GQA_ENV,
+    WARMUP_MIN_SEQ_LEN,
+    _fa4_bwd_pack_gqa_choices,
+)
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_attention_deterministic,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
@@ -63,11 +71,15 @@ _TILE = 128
 FLEX_MIN_HEAD_DIM = 16
 # Query rows of a dense mask reduced to key runs per pass, to bound the temporaries.
 _INTERVAL_ROWS = 256
+# Cap per-chunk element count across batch and key length (~4 MiB of int32 temporaries).
+_INTERVAL_ELEMENTS = _INTERVAL_ROWS * 4096
 
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
-_INTERVALS_ATTR = "_flex_sliding_intervals"
+_MASK_ANALYSIS_ATTR = "_flex_sliding_mask_analysis"
+# Head widths FA4's SM100 dense causal kernel validates (used when ``_TILE < seq <= window`` on pure-causal masks).
+_FA4_CAUSAL_HEAD_DIMS = (64, 128, 192, 256)
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -85,25 +97,68 @@ def _pad_to_tile(length: int) -> int:
     return -length % _TILE
 
 
+def _analyze_mask_batch(
+    allowed: torch.Tensor,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], bool, bool] | None:
+    """For a boolean ``[B, Q, K]`` mask, return ``((first, last), is_pure_causal, is_same_rows)`` or ``None`` when any
+    query's allowed keys are not a single contiguous run. One host sync for the whole batch."""
+    batch, q_len, kv_len = allowed.shape
+    if batch == 0:
+        return None
+    first = torch.empty((batch, q_len), dtype=torch.int32, device=allowed.device)
+    last = torch.empty_like(first)
+    contiguous = torch.ones((), dtype=torch.bool, device=allowed.device)
+    row_chunk = max(1, _INTERVAL_ELEMENTS // max(batch * kv_len, 1))
+    for start in range(0, q_len, row_chunk):
+        rows = allowed[:, start : start + row_chunk]
+        count = rows.sum(dim=-1, dtype=torch.int32)
+        lo = rows.view(torch.uint8).argmax(dim=-1)  # the first allowed key (0 for an empty row)
+        runs = rows[..., 0].to(torch.int32) + (rows[..., 1:] & ~rows[..., :-1]).sum(dim=-1, dtype=torch.int32)
+        contiguous &= (runs <= 1).all()
+        empty = count == 0
+        first[:, start : start + rows.shape[1]] = torch.where(empty, kv_len, lo)
+        last[:, start : start + rows.shape[1]] = torch.where(empty, -1, lo + count - 1)
+    same_rows = (
+        torch.ones((), dtype=torch.bool, device=allowed.device)
+        if batch == 1
+        else ((first == first[:1]) & (last == last[:1])).all()
+    )
+    if q_len == kv_len:
+        positions = torch.arange(q_len, dtype=torch.int32, device=allowed.device)
+        pure_causal = ((first == 0) & (last == positions)).all()
+    else:
+        pure_causal = torch.zeros((), dtype=torch.bool, device=allowed.device)
+    is_contig, is_pure_causal, is_same = torch.stack((contiguous, pure_causal, same_rows)).tolist()
+    if not is_contig:  # one host sync per mask, which every sliding layer of a forward shares
+        return None
+    return (first, last), bool(is_pure_causal), bool(is_same)
+
+
+def _mask_analysis(
+    attention_mask: torch.Tensor,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], bool, bool] | None:
+    """Cached ``((first, last), is_pure_causal, is_same_rows)`` on ``attention_mask`` (freed with the mask)."""
+    if hasattr(attention_mask, _MASK_ANALYSIS_ATTR):
+        return getattr(attention_mask, _MASK_ANALYSIS_ATTR)
+    analysis = _analyze_mask_batch(attention_mask.to(torch.bool)[:, 0])
+    setattr(attention_mask, _MASK_ANALYSIS_ATTR, analysis)
+    return analysis
+
+
 def key_intervals(allowed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Per query, the first and last key of a boolean ``[Q, K]`` mask as int32 ``[Q]`` tensors (an empty row gets
     ``first = K``, ``last = -1``), or ``None`` when some query's keys are not one contiguous run."""
-    q_len, kv_len = allowed.shape
-    first = torch.empty(q_len, dtype=torch.int32, device=allowed.device)
-    last = torch.empty_like(first)
-    contiguous = torch.ones((), dtype=torch.bool, device=allowed.device)
-    for start in range(0, q_len, _INTERVAL_ROWS):
-        rows = allowed[start : start + _INTERVAL_ROWS]
-        count = rows.sum(dim=-1, dtype=torch.int32)
-        lo = rows.view(torch.uint8).argmax(dim=-1)  # the first allowed key (0 for an empty row)
-        runs = rows[:, 0].to(torch.int32) + (rows[:, 1:] & ~rows[:, :-1]).sum(dim=-1, dtype=torch.int32)
-        contiguous &= (runs <= 1).all()
-        empty = count == 0
-        first[start : start + rows.shape[0]] = torch.where(empty, kv_len, lo)
-        last[start : start + rows.shape[0]] = torch.where(empty, -1, lo + count - 1)
-    if not contiguous.item():  # one host sync per mask, which every sliding layer of a forward shares
+    analysis = _analyze_mask_batch(allowed.unsqueeze(0))
+    if analysis is None:
         return None
-    return first, last
+    first, last = analysis[0]
+    return first[0], last[0]
+
+
+def is_pure_causal_mask(attention_mask: torch.Tensor) -> bool:
+    """Whether every batch row of a ``[B, 1, S, S]`` boolean mask is a single unpadded causal document."""
+    analysis = _mask_analysis(attention_mask)
+    return analysis is not None and analysis[1]
 
 
 def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) -> BlockMask:
@@ -134,18 +189,21 @@ def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) ->
 
 
 def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
-    """``None`` when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
+    """``None`` when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask;
+    identical batch rows share one ``BlockMask``."""
     masks = getattr(attention_mask, _BLOCK_MASKS_ATTR, None)
     if masks is not None:
         return masks or None
     kv_len = attention_mask.shape[-1]
-    masks = []
-    for row in attention_mask.to(torch.bool):
-        intervals = key_intervals(row[0])
-        if intervals is None:
-            masks = []
-            break
-        masks.append(interval_block_mask(*intervals, kv_len))
+    analysis = _mask_analysis(attention_mask)
+    if analysis is None:
+        masks = []
+    else:
+        (first, last), _, is_same = analysis
+        if is_same:
+            masks = [interval_block_mask(first[0], last[0], kv_len)] * first.shape[0]
+        else:
+            masks = [interval_block_mask(row_first, row_last, kv_len) for row_first, row_last in zip(first, last, strict=True)]
     setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
     return masks or None
 
@@ -153,21 +211,8 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
 def row_key_intervals(attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Per-row ``(first, last)`` int32 ``[B, Q]`` key bounds for a boolean ``[B, 1, Q, K]`` mask, or ``None`` when
     some query's keys are not one contiguous run. Built once per mask tensor."""
-    if hasattr(attention_mask, _INTERVALS_ATTR):
-        return getattr(attention_mask, _INTERVALS_ATTR)
-    firsts, lasts = [], []
-    bounds: tuple[torch.Tensor, torch.Tensor] | None = None
-    for row in attention_mask.to(torch.bool):
-        intervals = key_intervals(row[0])
-        if intervals is None:
-            break
-        firsts.append(intervals[0])
-        lasts.append(intervals[1])
-    else:
-        if firsts:
-            bounds = (torch.stack(firsts), torch.stack(lasts))
-    setattr(attention_mask, _INTERVALS_ATTR, bounds)
-    return bounds
+    analysis = _mask_analysis(attention_mask)
+    return None if analysis is None else analysis[0]
 
 
 def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] | None:
@@ -176,20 +221,16 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
     if hasattr(attention_mask, _DOCUMENTS_ATTR):
         return getattr(attention_mask, _DOCUMENTS_ATTR)
     batch, _, seq, _ = attention_mask.shape
-    positions = torch.arange(seq, dtype=torch.int32, device=attention_mask.device)
-    causal = torch.ones((), dtype=torch.bool, device=attention_mask.device)
-    starts, documents = [], None
-    for row in attention_mask:
-        intervals = key_intervals(row[0])
-        if intervals is None:
-            break
-        first, last = intervals
+    documents = None
+    bounds = row_key_intervals(attention_mask)
+    if bounds is not None:
+        first, last = bounds
+        positions = torch.arange(seq, dtype=torch.int32, device=attention_mask.device)
         begins = first == positions
-        document_start = torch.where(begins, positions, 0).cummax(dim=0).values
-        causal &= ((last == positions) & (first == document_start)).all()
-        starts.append(positions[begins] + len(starts) * seq)
-    else:
+        document_start = torch.where(begins, positions, 0).cummax(dim=1).values
+        causal = ((last == positions) & (first == document_start)).all()
         if causal.item():
+            starts = [positions[begins[row]] + row * seq for row in range(batch)]
             cu_seqlens = torch.cat([*starts, positions.new_tensor([batch * seq])])
             documents = cu_seqlens, int(cu_seqlens.diff().max())
     setattr(attention_mask, _DOCUMENTS_ATTR, documents)
@@ -199,6 +240,8 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     """Each batch row of ``[B, H, S, D]`` as a contiguous ``[1, H, S', D]``, ``S'`` padded to whole tiles."""
     padding = _pad_to_tile(tensor.shape[-2])
+    if tensor.shape[0] == 1:
+        return [torch.nn.functional.pad(tensor, (0, 0, 0, padding)) if padding else tensor.contiguous()]
     return [
         torch.nn.functional.pad(row, (0, 0, 0, padding)) if padding else row.contiguous() for row in tensor.split(1)
     ]
@@ -225,21 +268,22 @@ def _block_sparse_attention(
     kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        out = torch.cat(
-            [
-                _compiled_flex(
-                    q,
-                    k,
-                    v,
-                    block_mask=block_mask,
-                    scale=scaling,
-                    enable_gqa=query.shape[1] != key.shape[1],
-                    kernel_options=kernel_options,
-                )
-                for q, k, v, block_mask in rows
-            ]
-        )
-    return out[:, :, :q_len].transpose(1, 2).contiguous()
+        outs = [
+            _compiled_flex(
+                q,
+                k,
+                v,
+                block_mask=block_mask,
+                scale=scaling,
+                enable_gqa=query.shape[1] != key.shape[1],
+                kernel_options=kernel_options,
+            )
+            for q, k, v, block_mask in rows
+        ]
+        out = outs[0] if len(outs) == 1 else torch.cat(outs)
+    if out.shape[-2] != q_len:
+        out = out[:, :, :q_len]
+    return out.transpose(1, 2).contiguous()
 
 
 class _Fp32ScoreMatmul(torch.autograd.Function):
@@ -396,14 +440,17 @@ def _flex_serves(
     window: int | None,
     scaling: float | None,
 ) -> bool:
-    """Whether FlexAttention takes a masked call: more queries than the window and one tile (a single-tile row gives
-    the block mask size-1 dims, which Dynamo specializes on), and the heads, widths and scaling of the call the warm-up
-    compiles for the module, so no call compiles mid-run."""
+    """Whether FlexAttention takes a masked call: more queries and keys than one tile (a single-tile side gives the
+    block mask size-1 dims, which Dynamo specializes on), and the heads, widths and scaling of the call the warm-up
+    compiles for the module, so no call compiles mid-run. Calls within the sliding window (``_TILE < seq <= window``)
+    still skip upper-triangle and cross-document tiles and avoid dense-bias mem-efficient SDPA."""
+    _ = window
     if not (
         attention_mask is not None
         and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
         and _flex_widths(query.shape[-1], value.shape[-1])
-        and query.shape[-2] > max(window or 0, _TILE)
+        and query.shape[-2] > _TILE
+        and key.shape[-2] > _TILE
     ):
         return False
     call = _flex_call(module)
@@ -423,6 +470,68 @@ def _flex_serves(
         expected,
     )
     return False
+
+
+def flex_sliding_fa4_enabled() -> bool:
+    return env_flag("HALO_FLEX_SLIDING_FA4", True)
+
+
+@functools.lru_cache(maxsize=1)
+def _fa4_dense_kernel():
+    try:
+        return flash_kernel("flash_attention_4", varlen=False)
+    except ImportError:
+        return None
+
+
+def _effective_dtype(tensor: torch.Tensor) -> torch.dtype:
+    if torch.is_autocast_enabled(tensor.device.type):
+        return torch.get_autocast_dtype(tensor.device.type)
+    return tensor.dtype
+
+
+def _fa4_causal_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    window: int | None,
+) -> bool:
+    """Whether SM100 FA4 dense causal can serve a sliding-window call whose sequence fits within the window
+    (``_TILE < seq <= window``), where the window masks no keys and ``window_size=(None, None)`` is exact."""
+    if not (
+        attention_mask is not None
+        and window is not None
+        and window > _TILE
+        and _TILE < query.shape[-2] <= window
+        and query.shape[-2] == key.shape[-2]
+        and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
+        and query.shape[-1] == value.shape[-1]
+        and query.shape[-1] in _FA4_CAUSAL_HEAD_DIMS
+        and query.shape[1] % key.shape[1] == 0
+        and is_blackwell_gpu()
+        and flex_sliding_fa4_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
+        and not flash_attention_deterministic()
+    ):
+        return False
+    return _effective_dtype(query) in (torch.bfloat16, torch.float16) and _fa4_dense_kernel() is not None
+
+
+def _fa4_causal_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Batched SM100 FA4 pure-causal attention; returns ``[B, S, H, D]`` with zero input/output copies on Gemma 4."""
+    fa4_fn = _fa4_dense_kernel()
+    assert fa4_fn is not None
+    query, key, value = to_autocast_dtype(query, key, value)
+    q_t, k_t, v_t = query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+    with torch.autocast(query.device.type, enabled=False):
+        out = fa4_fn(q_t, k_t, v_t, softmax_scale=scale, causal=True, window_size=(None, None))
+    return out[0] if isinstance(out, tuple) else out
 
 
 def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None) -> bool:
@@ -485,6 +594,12 @@ def flex_sliding_attention(
     ):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+    if (
+        eligible
+        and _fa4_causal_serves(query, key, value, attention_mask, sliding_window)
+        and is_pure_causal_mask(attention_mask)
+    ):
+        return _fa4_causal_attention(query, key, value, scale), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
@@ -576,9 +691,61 @@ def warm_flex_sliding_kernels(
             if records_grad:
                 out.sum().backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
+    _warm_flex_sliding_fa4_kernels(calls, dtype=dtype, device=device)
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
     )
+
+
+def _warm_flex_sliding_fa4_kernels(
+    calls: set[AttentionCall], *, dtype: torch.dtype, device: torch.device
+) -> None:
+    """Warm SM100 FA4 dense causal for sliding calls with ``window > _TILE`` so no rank JIT-compiles mid-step."""
+    if (
+        device.type != "cuda"
+        or dtype not in (torch.bfloat16, torch.float16)
+        or not is_blackwell_gpu()
+        or not flex_sliding_fa4_enabled()
+        or torch.are_deterministic_algorithms_enabled()
+        or flash_attention_deterministic()
+    ):
+        return
+    fa4_calls = sorted(
+        {
+            (c.heads, c.kv_heads, c.head_dim)
+            for c in calls
+            if c.window is not None
+            and c.window > _TILE
+            and c.head_dim == c.v_head_dim
+            and c.head_dim in _FA4_CAUSAL_HEAD_DIMS
+            and c.softcap is None
+        }
+    )
+    if not fa4_calls:
+        return
+    fa4_fn = _fa4_dense_kernel()
+    if fa4_fn is None:
+        return
+    try:
+        seq = max(WARMUP_MIN_SEQ_LEN, 2 * _TILE)
+        pack_choices = _fa4_bwd_pack_gqa_choices()
+        for heads, kv_heads, head_dim in fa4_calls:
+            q = torch.zeros((1, seq, heads, head_dim), device=device, dtype=dtype)
+            k = torch.zeros((1, seq, kv_heads, head_dim), device=device, dtype=dtype)
+            v = torch.zeros((1, seq, kv_heads, head_dim), device=device, dtype=dtype)
+            with torch.no_grad():
+                fa4_fn(q, k, v, softmax_scale=head_dim**-0.5, causal=True, window_size=(None, None))
+            q, k, v = (t.requires_grad_() for t in (q, k, v))
+            for choice in pack_choices:
+                with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
+                    out = fa4_fn(q, k, v, softmax_scale=head_dim**-0.5, causal=True, window_size=(None, None))
+                    (out[0] if isinstance(out, tuple) else out).sum().backward()
+        logger.info(
+            f"Warmed {SDPA_FLEX_SLIDING} FA4 dense causal kernels for {fa4_calls} "
+            f"(dtype={dtype}, bwd_pack_gqa={pack_choices})"
+        )
+    except Exception as exc:
+        logger.warning(f"{SDPA_FLEX_SLIDING} FA4 warmup skipped (non-fatal): {type(exc).__name__}: {exc}")
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:

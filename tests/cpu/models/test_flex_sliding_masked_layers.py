@@ -257,9 +257,13 @@ def test_flex_serves_masked_rows_past_a_tile_on_narrow_heads():
     serves = _flex_serves
     assert serves(q, k, mask, None)
     assert serves(q, k, mask, 128)
-    assert not serves(q, k, mask, 300)  # every query within the window: no tile skipped
+    # Within the sliding window (``_TILE < seq <= window``), causal upper-triangle and packed inter-document tiles are
+    # still skipped and FlexAttention avoids dense-bias mem-efficient SDPA.
+    assert serves(q, k, mask, 300)
+    assert serves(q, k, mask, 1024)
     assert not serves(q, k, None, None)  # unmasked calls keep SDPA's causal kernel
     assert not serves(q[..., :TILE, :], k[..., :TILE, :], mask[..., :TILE, :TILE], None)
+    assert not serves(q, k[..., :TILE, :], mask[..., :TILE], None)  # single-tile key side keeps SDPA
     assert not serves(torch.zeros(2, 4, 300, 512), k, mask, None)  # past the widest head flex runs here
     assert not serves(q, k, mask[:1], None)  # one mask for every row
     # The mask must cover exactly the call's queries and keys, the only shape the warm-up compiles.
@@ -491,6 +495,83 @@ def test_the_varlen_path_takes_only_wide_head_self_attention():
     assert not serves(q[..., :256], k[..., :256], mask)  # FlexAttention's width
     assert not serves(q[:, :, :299], k, mask[:, :, :299])  # queries other than the keys
     assert not serves(q, k, mask[:1])
+
+
+def test_batched_key_intervals_and_single_batch_flex_path():
+    """Batched interval extraction handles multi-row masks in one pass, rejects non-contiguous rows, and single-row
+    ``_block_sparse_attention`` skips ``torch.cat``."""
+    row_a = _window([180, 120], 256)
+    row_b = _window([300], 512)
+    batched = _batch(row_a, row_b)
+    first, last = sdpa_flex_sliding.row_key_intervals(batched)
+    for idx, row in enumerate((row_a, row_b)):
+        exp_f, exp_l = sdpa_flex_sliding.key_intervals(row)
+        assert torch.equal(first[idx], exp_f)
+        assert torch.equal(last[idx], exp_l)
+    holed = row_b.clone()
+    holed[200, 100] = False
+    assert sdpa_flex_sliding.row_key_intervals(_batch(row_a, holed)) is None
+    assert sdpa_flex_sliding.row_block_masks(_batch(row_a, holed)) is None
+
+    q = torch.randn(1, 4, 256, 32)
+    k = torch.randn(1, 2, 256, 32)
+    cat_calls = []
+    real_cat = torch.cat
+    with (
+        torch.no_grad(),
+        patch.object(sdpa_flex_sliding, "_compiled_flex", lambda x, *_a, **_k: x),
+        patch.object(torch, "cat", lambda *a, **k: cat_calls.append(1) or real_cat(*a, **k)),
+    ):
+        out = sdpa_flex_sliding._block_sparse_attention(q, k, k, [None], scaling=1.0)
+    assert cat_calls == [], "batch=1 must not issue a redundant torch.cat copy"
+    assert out.shape == (1, 256, 4, 32)
+    assert out.is_contiguous()
+
+
+def test_pure_causal_detection_shared_block_masks_and_fa4_gate(monkeypatch):
+    """Mask analysis detects pure-causal masks, shares one ``BlockMask`` across identical batch rows, and gates the
+    SM100 FA4 dense causal fast path on window, head dim, dtype, determinism, and ``HALO_FLEX_SLIDING_FA4``."""
+    seq = 256
+    causal = _documents([seq])
+    packed = _documents([150, 106])
+    padded = _documents([200], pad=56)
+
+    same_causal = _batch(causal, causal)
+    assert sdpa_flex_sliding.is_pure_causal_mask(same_causal)
+    shared = sdpa_flex_sliding.row_block_masks(same_causal)
+    assert shared is not None and len(shared) == 2 and shared[0] is shared[1]
+
+    mixed = _batch(causal, packed)
+    assert not sdpa_flex_sliding.is_pure_causal_mask(mixed)
+    distinct = sdpa_flex_sliding.row_block_masks(mixed)
+    assert distinct is not None and len(distinct) == 2 and distinct[0] is not distinct[1]
+
+    assert not sdpa_flex_sliding.is_pure_causal_mask(_batch(padded))
+
+    q = torch.zeros(2, 16, seq, 256, dtype=torch.bfloat16)
+    k = torch.zeros(2, 8, seq, 256, dtype=torch.bfloat16)
+    monkeypatch.setattr(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True)
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa4_dense_kernel", lambda: (lambda *a, **kw: a[0]))
+    monkeypatch.delenv("HALO_FLEX_SLIDING_FA4", raising=False)
+    monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC", raising=False)
+
+    assert sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 200)  # seq > window
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 128)  # window <= _TILE
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, None, 1024)
+    assert not sdpa_flex_sliding._fa4_causal_serves(q.float(), k.float(), k.float(), same_causal, 1024)
+    assert not sdpa_flex_sliding._fa4_causal_serves(
+        torch.zeros(2, 16, seq, 32, dtype=torch.bfloat16),
+        torch.zeros(2, 8, seq, 32, dtype=torch.bfloat16),
+        torch.zeros(2, 8, seq, 32, dtype=torch.bfloat16),
+        same_causal,
+        1024,
+    )
+    monkeypatch.setenv("HALO_FLEX_SLIDING_FA4", "0")
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)
+    monkeypatch.delenv("HALO_FLEX_SLIDING_FA4")
+    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)
 
 
 if __name__ == "__main__":

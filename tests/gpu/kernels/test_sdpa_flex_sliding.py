@@ -722,6 +722,129 @@ def test_rows_past_46k_tokens_match_sdpa():
         torch.cuda.empty_cache()
 
 
+def test_sliding_within_window_uses_flex_without_recompiling():
+    """Gemma 4's ``seq == window == 1024`` sliding shape:
+    - Unpacked pure-causal rows (B=1, B=2) take SM100 FA4 dense causal on Blackwell (no BlockMask, zero extra Dynamo
+      graphs) and match fp64 within SDPA's noise floor.
+    - Packed rows (``[600, 424]``), mixed batches (``[[1024], [600, 424]]``), and ``HALO_FLEX_SLIDING_FA4=0`` opt-out
+      stay on compiled FlexAttention (never dense-bias SDPA), compile zero extra graphs after warm-up, match fp64, and
+      keep packed documents bitwise isolated."""
+    seq, window, heads, kv_heads, dim = 1024, 1024, 16, 8, 256
+    cfg = Gemma4TextConfig(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        head_dim=dim,
+        global_head_dim=512,
+        num_global_key_value_heads=2,
+        sliding_window=window,
+        layer_types=["sliding_attention", "full_attention"],
+        enable_moe_block=False,
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=0,
+    )
+    cfg._attn_implementation = register_flex_sliding_attention()
+    model = Gemma4ForCausalLM(cfg).cuda().to(torch.bfloat16)
+    torch._dynamo.reset()
+    counters = torch._dynamo.utils.counters
+    counters.clear()
+    warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
+    warmed_graphs = counters["stats"]["unique_graphs"]
+
+    module = model.model.layers[0].self_attn
+    assert module.is_sliding, "premise: layer 0 must remain a sliding-attention layer"
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    shape = {"device": "cuda", "dtype": torch.bfloat16, "generator": generator}
+    group = heads // kv_heads
+
+    def _check_case(rows: list[list[int]], *, expect_fa4: bool):
+        batch = len(rows)
+        q = torch.randn(batch, heads, seq, dim, **shape).requires_grad_()
+        k = torch.randn(batch, kv_heads, seq, dim, **shape).requires_grad_()
+        v = torch.randn(batch, kv_heads, seq, dim, **shape).requires_grad_()
+        grad = torch.randn(batch, seq, heads, dim, **shape)
+        dense = torch.stack([_sliding_mask(lengths, window) for lengths in rows])[:, None]
+
+        flex_calls, fa4_calls = [], []
+        with (
+            patch.object(torch._dynamo.config, "error_on_recompile", True),
+            patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(sdpa_flex_sliding._compiled_flex, flex_calls)),
+            patch.object(
+                sdpa_flex_sliding,
+                "_fa4_causal_attention",
+                _counting(sdpa_flex_sliding._fa4_causal_attention, fa4_calls),
+            ),
+        ):
+            out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                module, q, k, v, dense, scaling=1.0, sliding_window=window
+            )
+            out.backward(grad)
+
+        if expect_fa4:
+            assert len(fa4_calls) == 1 and len(flex_calls) == 0, (fa4_calls, flex_calls)
+        else:
+            assert len(fa4_calls) == 0 and len(flex_calls) == batch, (fa4_calls, flex_calls)
+
+        q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
+        scores = q64 @ k64.repeat_interleave(group, 1).transpose(-1, -2)
+        expected = (
+            torch.softmax(scores.masked_fill(~dense, float("-inf")), -1) @ v64.repeat_interleave(group, 1)
+        ).transpose(1, 2)
+        expected.backward(grad.double())
+
+        q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+            sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+                q2, k2.repeat_interleave(group, 1), v2.repeat_interleave(group, 1), attn_mask=dense, scale=1.0
+            ).transpose(1, 2)
+        sdpa_out.backward(grad)
+
+        for label, got, ref, truth in (
+            ("out", out, sdpa_out, expected),
+            ("dq", q.grad, q2.grad, q64.grad),
+            ("dk", k.grad, k2.grad, k64.grad),
+            ("dv", v.grad, v2.grad, v64.grad),
+        ):
+            got_err = fro_rel_err(got, truth)
+            sdpa_err = fro_rel_err(ref, truth)
+            assert got_err <= 1.5 * sdpa_err + 1e-4, f"{rows} {label}: {got_err:.2e} vs sdpa {sdpa_err:.2e}"
+
+    has_fa4 = sdpa_flex_sliding.is_blackwell_gpu() and sdpa_flex_sliding._fa4_dense_kernel() is not None
+    _check_case([[seq]], expect_fa4=has_fa4)
+    _check_case([[seq], [seq]], expect_fa4=has_fa4)
+    _check_case([[seq], [600, 424]], expect_fa4=False)
+    with patch.dict(os.environ, {"HALO_FLEX_SLIDING_FA4": "0"}):
+        _check_case([[seq]], expect_fa4=False)
+
+    # Bitwise document isolation on packed seq == window == 1024 ([600, 424]).
+    q = torch.randn(1, heads, seq, dim, **shape)
+    k = torch.randn(1, kv_heads, seq, dim, **shape)
+    v = torch.randn(1, kv_heads, seq, dim, **shape)
+    packed_mask = _sliding_mask([600, 424], window)[None, None]
+    flex_iso = []
+    with (
+        torch.no_grad(),
+        patch.object(torch._dynamo.config, "error_on_recompile", True),
+        patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(sdpa_flex_sliding._compiled_flex, flex_iso)),
+    ):
+        out_a, _ = sdpa_flex_sliding.flex_sliding_attention(
+            module, q, k, v, packed_mask, scaling=1.0, sliding_window=window
+        )
+        q[:, :, :600] *= 2.0
+        k[:, :, :600] -= 1.0
+        v[:, :, :600] += 1.0
+        out_b, _ = sdpa_flex_sliding.flex_sliding_attention(
+            module, q, k, v, packed_mask.clone(), scaling=1.0, sliding_window=window
+        )
+    assert len(flex_iso) == 2
+    assert not torch.equal(out_b[:, :600], out_a[:, :600]), "premise: perturbed document must change"
+    assert torch.equal(out_b[:, 600:], out_a[:, 600:]), "packed document isolation broken at seq == window"
+    assert counters["stats"]["unique_graphs"] == warmed_graphs, "compiled extra graph at seq == window"
+
+
 @gpu_test_main(exact_world_size=1, prefix="flex_sliding")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -734,7 +857,14 @@ def run(ctx) -> dict:
     record_check(
         checks, "compiled_flex_kernel_matches_fp64_reference", test_compiled_flex_kernel_matches_fp64_reference
     )
-    record_check(checks, "tuned_tiles_match_sdpa_at_gemma4_shapes", test_tuned_tiles_match_sdpa_at_gemma4_shapes)
+    record_check(
+        checks, "tuned_tiles_match_sdpa_at_gemma4_shapes", test_tuned_tiles_match_sdpa_at_gemma4_shapes
+    )
+    record_check(
+        checks,
+        "sliding_within_window_uses_flex_without_recompiling",
+        test_sliding_within_window_uses_flex_without_recompiling,
+    )
     record_check(
         checks, "bf16_model_error_is_within_the_sdpa_noise_floor", test_bf16_model_error_is_within_the_sdpa_noise_floor
     )
