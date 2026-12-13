@@ -602,6 +602,9 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "gemma4"), timeout=900
     ),
     "kernels/test_fused_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_fused_grad_norm_and_deferred_div.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=600
+    ),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_sonic_moe.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4"), timeout=600),
     "kernels/test_chunked_linear_ce.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=900),

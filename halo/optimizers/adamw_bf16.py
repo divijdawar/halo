@@ -634,6 +634,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._param_grad_scales: tuple[frozenset[int], float] | None = None
+        self._scale_scalar_cache: dict[tuple[torch.device, float], Tensor] = {}
         self._param_meta_cache: dict[int, _StaticParamMeta] = {}
         self._launch_slot_buffers: dict[tuple[torch.device, int], _LaunchSlotBuffers] = {}
 
@@ -665,9 +667,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def defer_param_grad_scale(self, param_ids: frozenset[int], scale: float) -> None:
+        """Fold a per-subset scalar gradient multiplier (such as EP's ``1 / expert_divisor``) into the next
+        :meth:`step` without touching the gradient buffers in place. Composes multiplicatively with
+        :meth:`defer_grad_scale`."""
+        self._param_grad_scales = (param_ids, float(scale))
+
     def zero_grad(self, set_to_none: bool = True) -> None:
-        # A scale deferred for gradients that are being discarded must not reach the next step's.
+        # Scales deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        self._param_grad_scales = None
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -678,17 +687,36 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        param_grad_scales, self._param_grad_scales = self._param_grad_scales, None
+        extra_ids, extra_factor = param_grad_scales if param_grad_scales is not None else (None, 1.0)
+        extra_scale_by_device: dict[torch.device, Tensor] = {}
+
+        def _effective_scale(pid: int, device: torch.device) -> tuple[bool, Tensor | None]:
+            if extra_ids is None or pid not in extra_ids:
+                return False, grad_scale
+            eff = extra_scale_by_device.get(device)
+            if eff is None:
+                if grad_scale is not None:
+                    eff = grad_scale * extra_factor
+                else:
+                    cache_key = (device, extra_factor)
+                    eff = self._scale_scalar_cache.get(cache_key)
+                    if eff is None:
+                        eff = torch.tensor(extra_factor, dtype=torch.float32, device=device)
+                        self._scale_scalar_cache[cache_key] = eff
+                extra_scale_by_device[device] = eff
+            return True, eff
+
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
-        pending: dict[tuple, tuple[list[_FusedUpdate], list[_StaticParamMeta]]] = {}
+        pending: dict[tuple, tuple[list[_FusedUpdate], list[_StaticParamMeta], Tensor | None]] = {}
+        eager_updates: list[tuple[dict, Tensor, str, dict, int, Tensor | None]] = []
         fused_params = []
         meta_cache = self._param_meta_cache
         step_mix_cache: dict[int, int] = {}
         divisor = _DIVISIBILITY.value
         slot_idx = 0
         for group in self.param_groups:
-            # They carry the group's hyperparameters, so they live per group (and dtype).
-            flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
             group_hparams_cache: dict[int, tuple[float, ...]] = {}
             beta1, beta2 = group["betas"]
             one_minus_beta1, one_minus_beta2 = 1.0 - beta1, 1.0 - beta2
@@ -704,12 +732,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
+                pid = id(p)
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
                     p_local = to_local(p)
                     ea_local = to_local(state["exp_avg"])
                     easq_local = to_local(state["exp_avg_sq"])
-                    pid = id(p)
                     meta = meta_cache.get(pid)
                     if meta is None or not meta.matches(name, p_local, ea_local, easq_local):
                         meta = _StaticParamMeta(name, p_local, ea_local, easq_local)
@@ -728,74 +756,85 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         group_hparams_cache[step] = hparams
                     sdiv = meta.static_div
                     divisible = (sdiv[0], sdiv[1], grad_local.data_ptr() % divisor == 0, sdiv[2], sdiv[3])
+                    is_extra, eff_scale = _effective_scale(pid, p_local.device)
                     group_key = (
                         meta.p_key,
                         (grad_local.device, grad_local.dtype),
                         meta.ea_key,
                         meta.easq_key,
                         divisible,
+                        is_extra,
                     )
                     update = _FusedUpdate(p, (p_local, grad_local, ea_local, easq_local), hparams, seed, divisible)
                     bucket = pending.get(group_key)
                     if bucket is None:
-                        bucket = ([], [])
+                        bucket = ([], [], eff_scale)
                         pending[group_key] = bucket
-                    launch_updates, launch_metas = bucket
+                    launch_updates, launch_metas, bucket_scale = bucket
                     launch_updates.append(update)
                     launch_metas.append(meta)
                     if len(launch_updates) == _tensors_per_launch(p_local.device):
-                        self._dispatch_fused_chunk(slot_idx, launch_updates, launch_metas, grad_scale, skip)
+                        self._dispatch_fused_chunk(slot_idx, launch_updates, launch_metas, bucket_scale, skip)
                         slot_idx += 1
                         launch_updates.clear()
                         launch_metas.clear()
                     continue
-                beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, step)
-                if p.dtype == torch.bfloat16:
-                    _eager_adam_bf16_step(
-                        p,
-                        p.grad,
-                        state["exp_avg"],
-                        state["exp_avg_sq"],
-                        step_size,
-                        bc2_sqrt,
-                        eps,
-                        wd_factor,
-                        beta1,
-                        beta2,
-                        sr_seed_pair(_SR_KEY, step, sr_param_index(name)),
-                        grad_scale,
-                        skip,
-                    )
-                    continue
+                _, eff_scale = _effective_scale(pid, p.device)
+                eager_updates.append((group, p, name, state, step, eff_scale))
 
-                # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one sharding,
-                # so the pointwise update on local shards writes through.
-                p_data = to_local(p).detach()
-                exp_avg = to_local(state["exp_avg"])
-                exp_avg_sq = to_local(state["exp_avg_sq"])
-                grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
-                ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
-                if skip is not None:
-                    if p_data.dtype not in flagged_operands:
-                        flagged_operands[p_data.dtype] = _flagged_fp32_operands(
-                            skip, p_data.dtype, beta1, beta2, wd_factor, eps
-                        )
-                    skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
-                    # A select, as a non-finite gradient survives multiplication by zero.
-                    grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
-                exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
-                exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
-                if group["weight_decay"] != 0.0:
-                    p_data.mul_(p_decay)
-                denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
-                p_data.addcdiv_(exp_avg, denom, value=-step_size)
-
-        for launch_updates, launch_metas in pending.values():
+        # Flush every fused bf16 bucket before eager fp32 router/norm params so the CPU overhead of
+        # eager per-tensor launches stays hidden behind the large fused bf16 HBM sweeps.
+        for launch_updates, launch_metas, bucket_scale in pending.values():
             if launch_updates:
-                self._dispatch_fused_chunk(slot_idx, launch_updates, launch_metas, grad_scale, skip)
+                self._dispatch_fused_chunk(slot_idx, launch_updates, launch_metas, bucket_scale, skip)
                 slot_idx += 1
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
+
+        # They carry the group's hyperparameters, so they live per group (and dtype).
+        flagged_operands_by_group: dict[tuple[int, torch.dtype], tuple[Tensor, ...]] = {}
+        for group, p, name, state, step, eff_scale in eager_updates:
+            beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, step)
+            if p.dtype == torch.bfloat16:
+                _eager_adam_bf16_step(
+                    p,
+                    p.grad,
+                    state["exp_avg"],
+                    state["exp_avg_sq"],
+                    step_size,
+                    bc2_sqrt,
+                    eps,
+                    wd_factor,
+                    beta1,
+                    beta2,
+                    sr_seed_pair(_SR_KEY, step, sr_param_index(name)),
+                    eff_scale,
+                    skip,
+                )
+                continue
+
+            # _foreach_* cannot mix FSDP2 DTensor params with plain tensors. All four tensors share one sharding,
+            # so the pointwise update on local shards writes through.
+            p_data = to_local(p).detach()
+            exp_avg = to_local(state["exp_avg"])
+            exp_avg_sq = to_local(state["exp_avg_sq"])
+            grad_fp32 = _scaled_grad(to_local(p.grad), eff_scale).float()
+            ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
+            if skip is not None:
+                fkey = (id(group), p_data.dtype)
+                if fkey not in flagged_operands_by_group:
+                    flagged_operands_by_group[fkey] = _flagged_fp32_operands(
+                        skip, p_data.dtype, beta1, beta2, wd_factor, eps
+                    )
+                skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands_by_group[fkey]
+                # A select, as a non-finite gradient survives multiplication by zero.
+                grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
+            exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
+            exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
+            if group["weight_decay"] != 0.0:
+                p_data.mul_(p_decay)
+            denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
+            p_data.addcdiv_(exp_avg, denom, value=-step_size)
         return loss
 
 

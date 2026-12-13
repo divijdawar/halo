@@ -58,6 +58,49 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
+def _expert_divisor_deferring_optimizer(trainer, expert_params: list[nn.Parameter]):
+    """Return the optimizer when it can fold ``1 / expert_divisor`` into ``step()`` for every trainable expert param,
+    skipping the in-place ``grad.div_(expert_divisor)`` HBM pass. Structural (never keyed on rank-local grad
+    presence), so every rank agrees even when a rank receives zero tokens for its local experts."""
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+    if optimizer is None or not hasattr(optimizer, "defer_param_grad_scale"):
+        return None
+    if not expert_params:
+        return None
+    stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    return optimizer if all(id(p) in stepped for p in expert_params) else None
+
+
+def _defer_or_divide_expert_grads(trainer, expert_params: list[nn.Parameter], expert_divisor: int, *, foreach: bool):
+    """Fold ``1 / expert_divisor`` into ``AdamWBF16.step()`` and ``_compute_global_grad_norm`` when eligible, avoiding
+    an in-place read+write over every expert gradient buffer; fall back to in-place division otherwise.
+
+    Restricted to power-of-2 divisors (every standard EP/DP width: 2, 4, 8, ...) so ``1 / expert_divisor`` is an exact
+    IEEE-754 exponent shift in both bf16 and fp32, matching in-place division bit for bit with zero rounding bias."""
+    if expert_divisor <= 1:
+        trainer._deferred_expert_divisor_step = None
+        return
+    state = getattr(trainer, "state", None)
+    is_pow2 = (expert_divisor & (expert_divisor - 1)) == 0
+    optimizer = (
+        _expert_divisor_deferring_optimizer(trainer, expert_params) if (state is not None and is_pow2) else None
+    )
+    if optimizer is not None:
+        expert_ids = frozenset(id(p) for p in expert_params)
+        optimizer.defer_param_grad_scale(expert_ids, 1.0 / expert_divisor)
+        trainer._deferred_expert_divisor_step = (state, state.global_step, expert_divisor)
+        return
+    trainer._deferred_expert_divisor_step = None
+    if foreach:
+        expert_grads = [p.grad for p in expert_params if p.grad is not None]
+        if expert_grads:
+            torch._foreach_div_(expert_grads, expert_divisor)
+    else:
+        for grad in (param.grad for param in expert_params if param.grad is not None):
+            grad.div_(expert_divisor)
+
+
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
@@ -177,24 +220,21 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # tokens, so the experts take only the divide, with no collective. When stepping with AdamWBF16, fold
+            # 1 / expert_divisor into grad-norm scaling and the optimizer kernel to avoid rewriting expert grads in HBM.
+            _defer_or_divide_expert_grads(self, expert_params, expert_divisor, foreach=False)
             return
 
         if replica_group is not None:
+            self._deferred_expert_divisor_step = None
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
             reduce_grads_bucketed(
                 expert_grads, op=dist.ReduceOp.SUM, divisor=expert_divisor, group=replica_group, fp32=fp32
             )
         else:
-            # R==1: the combine already summed every replica, so only the storage-dtype divide remains,
-            # and with no collective an expert this rank never touched keeps grad None.
-            expert_grads = [p.grad for p in expert_params if p.grad is not None]
-            if expert_grads:
-                torch._foreach_div_(expert_grads, expert_divisor)
+            # R==1: the combine already summed every replica, so only the divide remains, and with no collective an
+            # expert this rank never touched keeps grad None.
+            _defer_or_divide_expert_grads(self, expert_params, expert_divisor, foreach=True)
         # DP-scope AVG, not data_parallel_size: the per-rank loss is mean-normalized.
         world_grads = [p.grad for p in agree_grad_presence(world_params, ep_cfg.dp_scope_group)]
         reduce_grads_bucketed(world_grads, op=dist.ReduceOp.AVG, group=ep_cfg.dp_scope_group, fp32=fp32)
@@ -214,7 +254,12 @@ class GradientSyncMixin:
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG). Memoized in ``_param_id_caches`` so wrap invalidation clears it."""
         caches = getattr(self, "_param_id_caches", None)
-        cache_key = ("deferred_params", id(ep_cfg), bool(ep_cfg.is_deferred_dp), ep_cfg.ep_group_size)
+        cache_key = (
+            "deferred_params",
+            id(ep_cfg),
+            bool(getattr(ep_cfg, "is_deferred_dp", False)),
+            getattr(ep_cfg, "ep_group_size", None),
+        )
         if caches is not None and cache_key in caches:
             return caches[cache_key]
         expert_ids = self._get_sharded_expert_param_ids()
