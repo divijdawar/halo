@@ -21,6 +21,7 @@ from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.liger.dispatch import fused_loss_applied
+from halo.model_loading.liger.gemma4_fused import warm_gemma4_fused_kernels
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
 from halo.model_loading.parallel.keyed_init import build_keyed_model
@@ -232,6 +233,7 @@ def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> Non
         partial(warm_masked_matmul_kernels, model, dtype=dtype),
         partial(_warm_frozen_bank_kernels, model),
         partial(_warm_chunked_linear_ce_kernels, model, dtype=dtype),
+        partial(warm_gemma4_fused_kernels, model, dtype=dtype),
     )
 
 

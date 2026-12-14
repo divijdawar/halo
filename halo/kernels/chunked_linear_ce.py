@@ -1,7 +1,7 @@
 """Chunked linear projection + in-place softcapped cross-entropy for large-vocabulary causal LMs.
 
 Chunks over rows with ignored-target compaction and a deferred last-chunk ``dW``, so no ``[N, V]`` logits plane
-is materialized. The backward is pure BF16/FP32 unless ``fp8_bwd=True`` is passed explicitly.
+is materialized. The backward is pure BF16/FP32.
 """
 
 from __future__ import annotations
@@ -11,22 +11,14 @@ import logging
 from typing import Literal
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor
 from torch.amp import custom_bwd, custom_fwd
-
-try:
-    import triton
-    import triton.language as tl
-    from triton.language.extra.libdevice import tanh as _libdevice_tanh
-
-    _HAS_TRITON = True
-except ImportError:  # pragma: no cover - CPU-only host without triton
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
-    _libdevice_tanh = None  # type: ignore[assignment]
-    _HAS_TRITON = False
+from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.jit_cache import silence_cute_dsl_deprecations
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 logger = logging.getLogger(__name__)
@@ -35,13 +27,8 @@ logger = logging.getLogger(__name__)
 # single-chunk with zero fp32 dW accumulator while chunking 64k+ long-context cleanly via quack fp32 dW.
 DEFAULT_CHUNK_SIZE = 16384
 
-# 8-element BF16 alignment (16 bytes) for quack TMA; 16-element minimum / 128-element optimal K-tile for SM100 FP8.
+# 8-element BF16 alignment (16 bytes) for quack TMA.
 _QUACK_ALIGN = 8
-_FP8_ALIGN = 16
-_FP8_K_ALIGN = 128
-
-# Minimum compacted row count where factored tensorwise FP8 dx+dW (~4,390 TFLOPS) beats pure BF16 after W-quant.
-_FP8_BWD_MIN_M = 1024
 
 # 4096 / 256 threads (8 warps, 3 software pipeline stages) -> 5.45 TB/s on B200 HBM3e.
 _MAX_CE_BLOCK_V = 4096
@@ -61,8 +48,6 @@ def chunked_linear_ce_enabled() -> bool:
 
 def _ce_launch_config(n_cols: int) -> tuple[int, int]:
     """Choose ``(BLOCK_V, num_warps)`` for ``_inplace_softcap_ce_kernel`` maximizing SM100 HBM3e bandwidth."""
-    if not _HAS_TRITON:
-        raise RuntimeError("triton is required to launch _inplace_softcap_ce_kernel")
     block_v = min(_MAX_CE_BLOCK_V, triton.next_power_of_2(max(n_cols, 16)))
     num_warps = 8 if block_v >= 1024 else 4
     return block_v, num_warps
@@ -87,545 +72,206 @@ def _plan_chunks(
     return num_chunks, max(eff_chunk, 1)
 
 
-def _supports_fp8_bwd(
-    n_rows: int,
-    hidden: int,
-    vocab: int,
-    x_dtype: torch.dtype,
-    weight_dtype: torch.dtype,
-    device: torch.device,
-    *,
-    num_chunks: int,
-    fp8_bwd: bool | None,
-) -> bool:
-    """Whether exact-1-hot absorbed-scale FP8 backward should be used for this single-chunk training step."""
-    if fp8_bwd is False:
-        return False
-    if not _HAS_TRITON or device.type != "cuda" or num_chunks != 1:
-        return False
-    if x_dtype != torch.bfloat16 or weight_dtype != torch.bfloat16:
-        return False
-    if n_rows == 0 or hidden % _FP8_ALIGN != 0 or vocab % _FP8_ALIGN != 0:
-        return False
-    if fp8_bwd is None and n_rows < _FP8_BWD_MIN_M:
-        return False
-    major, _ = torch.cuda.get_device_capability(device)
-    # SM100+ only: Hopper's fast accumulation over K = vocab (262k) loses too much precision.
-    return major >= 10
+@triton.jit
+def _inplace_softcap_ce_kernel(
+    logits_ptr,
+    stride_logits_row,
+    targets_ptr,
+    loss_ptr,
+    predicted_ptr,
+    n_cols,
+    ignore_index,
+    softcap,
+    inv_softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    COMPUTE_GRAD: tl.constexpr,
+    RETURN_PREDICTED: tl.constexpr,
+    EVEN_V: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    """One program per token row: software-pipelined fp32 online-exp2 CE, guarded argmax, and in-place dlogits."""
+    row_idx = tl.program_id(0).to(tl.int64)
+    row_ptr = logits_ptr + row_idx * tl.full((), stride_logits_row, dtype=tl.int64)
+    y = tl.load(targets_ptr + row_idx).to(tl.int64)
 
-
-if _HAS_TRITON:
-
-    @triton.jit
-    def _fast_tanh(x):
-        """IEEE-exact fp32 ``tanh`` via ``libdevice.tanh`` (matches ``fused_glu`` and eager ``torch.tanh``)."""
-        return _libdevice_tanh(x)
-
-    @triton.jit
-    def _inplace_softcap_ce_kernel(
-        logits_ptr,
-        stride_logits_row,
-        targets_ptr,
-        loss_ptr,
-        predicted_ptr,
-        n_cols,
-        ignore_index,
-        softcap,
-        inv_softcap,
-        HAS_SOFTCAP: tl.constexpr,
-        COMPUTE_GRAD: tl.constexpr,
-        RETURN_PREDICTED: tl.constexpr,
-        EVEN_V: tl.constexpr,
-        BLOCK_V: tl.constexpr,
-        STAGES: tl.constexpr,
-    ):
-        """One program per token row: software-pipelined fp32 online-exp2 CE, guarded argmax, and in-place dlogits."""
-        row_idx = tl.program_id(0).to(tl.int64)
-        row_ptr = logits_ptr + row_idx * tl.full((), stride_logits_row, dtype=tl.int64)
-        y = tl.load(targets_ptr + row_idx).to(tl.int64)
-
-        if y == ignore_index:
-            tl.store(loss_ptr + row_idx, 0.0)
-            if RETURN_PREDICTED:
-                tl.store(predicted_ptr + row_idx, -1)
-            if COMPUTE_GRAD:
-                zero = tl.zeros((BLOCK_V,), dtype=row_ptr.dtype.element_ty)
-                for col_start in range(0, n_cols, BLOCK_V):
-                    cols = col_start + tl.arange(0, BLOCK_V)
-                    if EVEN_V:
-                        tl.store(row_ptr + cols, zero, eviction_policy="evict_first")
-                    else:
-                        tl.store(row_ptr + cols, zero, mask=cols < n_cols, eviction_policy="evict_first")
-            return
-
-        log2e: tl.constexpr = 1.4426950408889634
-        ln2: tl.constexpr = 0.6931471805599453
-        softcap_log2e = softcap * log2e
-
-        # Target logit read once before streaming, matching the exact fp32 value used in softmax.
-        z_y = tl.load(row_ptr + y).to(tl.float32)
-        s_y = _fast_tanh(z_y * inv_softcap) * softcap if HAS_SOFTCAP else z_y
-
-        # Pass 1: software-pipelined online softmax in base-2 (hardware EX2 + tanh.approx) + guarded argmax.
-        m2 = tl.full((), float("-inf"), dtype=tl.float32)
-        d = tl.full((), 0.0, dtype=tl.float32)
-        best_val = tl.full((), float("-inf"), dtype=tl.float32)
-        best_idx = tl.full((), 0, dtype=tl.int64)
-
-        for col_start in tl.range(0, n_cols, BLOCK_V, num_stages=STAGES):
-            cols = col_start + tl.arange(0, BLOCK_V)
-            if EVEN_V:
-                z = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-                if HAS_SOFTCAP:  # noqa: SIM108 - compile-time tl.constexpr branch
-                    s2 = _fast_tanh(z * inv_softcap) * softcap_log2e
-                else:
-                    s2 = z * log2e
-            else:
-                mask = cols < n_cols
-                z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                if HAS_SOFTCAP:
-                    s2 = tl.where(mask, _fast_tanh(z * inv_softcap) * softcap_log2e, float("-inf"))
-                else:
-                    s2 = tl.where(mask, z * log2e, float("-inf"))
-
-            block_max2 = tl.max(s2, axis=0)
-            m2_new = tl.maximum(m2, block_max2)
-            d = d * tl.math.exp2(m2 - m2_new) + tl.sum(tl.math.exp2(s2 - m2_new), axis=0)
-            m2 = m2_new
-
-            if RETURN_PREDICTED:  # noqa: SIM102 - compile-time tl.constexpr guard
-                if block_max2 > best_val:
-                    best_val = block_max2
-                    best_idx = tl.argmax(s2, axis=0).to(tl.int64) + col_start
-
-        lse2 = m2 + tl.math.log2(d)
-        tl.store(loss_ptr + row_idx, lse2 * ln2 - s_y)
+    if y == ignore_index:
+        tl.store(loss_ptr + row_idx, 0.0)
         if RETURN_PREDICTED:
-            tl.store(predicted_ptr + row_idx, best_idx)
-
-        # Pass 2 (training only): overwrite logits in-place with (p - 1_y) * ds/dz in a single pass (no post-loop
-        # barrier or second write to col y).
+            tl.store(predicted_ptr + row_idx, -1)
         if COMPUTE_GRAD:
-            for col_start in tl.range(0, n_cols, BLOCK_V, num_stages=STAGES):
-                cols = col_start + tl.arange(0, BLOCK_V)
-                if EVEN_V:
-                    z = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-                    if HAS_SOFTCAP:
-                        t = _fast_tanh(z * inv_softcap)
-                        s2 = t * softcap_log2e
-                        ds_dz = tl.fma(-t, t, 1.0)
-                    else:
-                        s2 = z * log2e
-                        ds_dz = 1.0
-                    p = tl.math.exp2(s2 - lse2)
-                    d_z = tl.where(cols == y, p - 1.0, p) * ds_dz
-                    tl.store(row_ptr + cols, d_z.to(row_ptr.dtype.element_ty), eviction_policy="evict_first")
-                else:
-                    mask = cols < n_cols
-                    z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                    if HAS_SOFTCAP:
-                        t = _fast_tanh(z * inv_softcap)
-                        s2 = t * softcap_log2e
-                        ds_dz = tl.fma(-t, t, 1.0)
-                    else:
-                        s2 = z * log2e
-                        ds_dz = 1.0
-                    p = tl.math.exp2(s2 - lse2)
-                    d_z = tl.where(cols == y, p - 1.0, p) * ds_dz
-                    tl.store(
-                        row_ptr + cols, d_z.to(row_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
-                    )
-
-    @triton.jit
-    def _ce_emit_fp8_kernel(
-        logits_ptr,
-        stride_logits_row,
-        p_fp8_ptr,
-        stride_p_row,
-        targets_ptr,
-        loss_ptr,
-        predicted_ptr,
-        scale_p_ptr,
-        ds_dz_y_ptr,
-        n_cols,
-        ignore_index,
-        softcap,
-        inv_softcap,
-        HAS_SOFTCAP: tl.constexpr,
-        RETURN_PREDICTED: tl.constexpr,
-        EVEN_V: tl.constexpr,
-        BLOCK_V: tl.constexpr,
-        STAGES: tl.constexpr,
-    ):
-        """FP32 softcap CE emitting row-scaled ``P_fp8 = quant(p * ds/dz)``, ``scale_p``, and 1-hot ``ds_dz_y``."""
-        row_idx = tl.program_id(0).to(tl.int64)
-        row_ptr = logits_ptr + row_idx * tl.full((), stride_logits_row, dtype=tl.int64)
-        out_ptr = p_fp8_ptr + row_idx * tl.full((), stride_p_row, dtype=tl.int64)
-        y = tl.load(targets_ptr + row_idx).to(tl.int64)
-
-        if y == ignore_index:
-            tl.store(loss_ptr + row_idx, 0.0)
-            tl.store(scale_p_ptr + row_idx, 0.0)
-            tl.store(ds_dz_y_ptr + row_idx, 0.0)
-            if RETURN_PREDICTED:
-                tl.store(predicted_ptr + row_idx, -1)
-            zero = tl.zeros((BLOCK_V,), dtype=tl.float8e4nv)
+            zero = tl.zeros((BLOCK_V,), dtype=row_ptr.dtype.element_ty)
             for col_start in range(0, n_cols, BLOCK_V):
                 cols = col_start + tl.arange(0, BLOCK_V)
                 if EVEN_V:
-                    tl.store(out_ptr + cols, zero, eviction_policy="evict_first")
+                    tl.store(row_ptr + cols, zero, eviction_policy="evict_first")
                 else:
-                    tl.store(out_ptr + cols, zero, mask=cols < n_cols, eviction_policy="evict_first")
-            return
+                    tl.store(row_ptr + cols, zero, mask=cols < n_cols, eviction_policy="evict_first")
+        return
 
-        log2e: tl.constexpr = 1.4426950408889634
-        ln2: tl.constexpr = 0.6931471805599453
-        softcap_log2e = softcap * log2e
+    log2e: tl.constexpr = 1.4426950408889634
+    ln2: tl.constexpr = 0.6931471805599453
+    softcap_log2e = softcap * log2e
 
-        z_y = tl.load(row_ptr + y).to(tl.float32)
-        if HAS_SOFTCAP:
-            t_y = _fast_tanh(z_y * inv_softcap)
-            s_y = t_y * softcap
-            ds_dz_y = tl.fma(-t_y, t_y, 1.0)
+    # Target logit read once before streaming, matching the exact fp32 value used in softmax.
+    z_y = tl.load(row_ptr + y).to(tl.float32)
+    s_y = tanh(z_y * inv_softcap) * softcap if HAS_SOFTCAP else z_y
+
+    # Pass 1: software-pipelined online softmax in base-2 (hardware EX2 + libdevice tanh) + guarded argmax.
+    m2 = tl.full((), float("-inf"), dtype=tl.float32)
+    d = tl.full((), 0.0, dtype=tl.float32)
+    best_val = tl.full((), float("-inf"), dtype=tl.float32)
+    best_idx = tl.full((), 0, dtype=tl.int64)
+
+    for col_start in tl.range(0, n_cols, BLOCK_V, num_stages=STAGES):
+        cols = col_start + tl.arange(0, BLOCK_V)
+        if EVEN_V:
+            z = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            s2 = tanh(z * inv_softcap) * softcap_log2e if HAS_SOFTCAP else z * log2e
         else:
-            s_y = z_y
-            ds_dz_y = 1.0
-        tl.store(ds_dz_y_ptr + row_idx, ds_dz_y)
+            mask = cols < n_cols
+            z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            s2_raw = tanh(z * inv_softcap) * softcap_log2e if HAS_SOFTCAP else z * log2e
+            s2 = tl.where(mask, s2_raw, float("-inf"))
 
-        # Pass 1: online softmax in base-2 + guarded argmax.
-        m2 = tl.full((), float("-inf"), dtype=tl.float32)
-        d = tl.full((), 0.0, dtype=tl.float32)
-        best_val = tl.full((), float("-inf"), dtype=tl.float32)
-        best_idx = tl.full((), 0, dtype=tl.int64)
+        block_max2 = tl.max(s2, axis=0)
+        m2_new = tl.maximum(m2, block_max2)
+        d = d * tl.math.exp2(m2 - m2_new) + tl.sum(tl.math.exp2(s2 - m2_new), axis=0)
+        m2 = m2_new
 
+        if RETURN_PREDICTED:  # noqa: SIM102 - compile-time tl.constexpr guard
+            if block_max2 > best_val:
+                best_val = block_max2
+                best_idx = tl.argmax(s2, axis=0).to(tl.int64) + col_start
+
+    lse2 = m2 + tl.math.log2(d)
+    tl.store(loss_ptr + row_idx, lse2 * ln2 - s_y)
+    if RETURN_PREDICTED:
+        tl.store(predicted_ptr + row_idx, best_idx)
+
+    # Pass 2 (training only): overwrite logits in-place with (p - 1_y) * ds/dz in a single pass (no post-loop
+    # barrier or second write to col y).
+    if COMPUTE_GRAD:
         for col_start in tl.range(0, n_cols, BLOCK_V, num_stages=STAGES):
             cols = col_start + tl.arange(0, BLOCK_V)
             if EVEN_V:
                 z = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-                if HAS_SOFTCAP:  # noqa: SIM108 - compile-time tl.constexpr branch
-                    s2 = _fast_tanh(z * inv_softcap) * softcap_log2e
-                else:
-                    s2 = z * log2e
             else:
                 mask = cols < n_cols
                 z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                if HAS_SOFTCAP:
-                    s2 = tl.where(mask, _fast_tanh(z * inv_softcap) * softcap_log2e, float("-inf"))
-                else:
-                    s2 = tl.where(mask, z * log2e, float("-inf"))
-
-            block_max2 = tl.max(s2, axis=0)
-            m2_new = tl.maximum(m2, block_max2)
-            d = d * tl.math.exp2(m2 - m2_new) + tl.sum(tl.math.exp2(s2 - m2_new), axis=0)
-            m2 = m2_new
-
-            if RETURN_PREDICTED:  # noqa: SIM102 - compile-time tl.constexpr guard
-                if block_max2 > best_val:
-                    best_val = block_max2
-                    best_idx = tl.argmax(s2, axis=0).to(tl.int64) + col_start
-
-        lse2 = m2 + tl.math.log2(d)
-        tl.store(loss_ptr + row_idx, lse2 * ln2 - s_y)
-        if RETURN_PREDICTED:
-            tl.store(predicted_ptr + row_idx, best_idx)
-
-        # Row scale from Pass-1 max probability (upper bound on max(p * ds/dz) since 0 <= ds/dz <= 1).
-        max_p = tl.maximum(tl.math.exp2(m2 - lse2), 1e-12)
-        scale_p = max_p * (1.0 / 448.0)
-        inv_scale_p = 448.0 / max_p
-        tl.store(scale_p_ptr + row_idx, scale_p)
-
-        # Pass 2: emit smooth non-negative P_fp8 = clamp((p * ds/dz) / scale_p, 0, 448) in 1 B/elem (no 1-hot spike!).
-        for col_start in tl.range(0, n_cols, BLOCK_V, num_stages=STAGES):
-            cols = col_start + tl.arange(0, BLOCK_V)
+            if HAS_SOFTCAP:
+                t = tanh(z * inv_softcap)
+                s2 = t * softcap_log2e
+                ds_dz = tl.fma(-t, t, 1.0)
+            else:
+                s2 = z * log2e
+                ds_dz = 1.0
+            p = tl.math.exp2(s2 - lse2)
+            d_z = tl.where(cols == y, p - 1.0, p) * ds_dz
             if EVEN_V:
-                z = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-                if HAS_SOFTCAP:
-                    t = _fast_tanh(z * inv_softcap)
-                    s2 = t * softcap_log2e
-                    ds_dz = tl.fma(-t, t, 1.0)
-                else:
-                    s2 = z * log2e
-                    ds_dz = 1.0
-                p_q = tl.clamp(tl.math.exp2(s2 - lse2) * ds_dz * inv_scale_p, 0.0, 448.0)
-                tl.store(out_ptr + cols, p_q.to(tl.float8e4nv), eviction_policy="evict_first")
+                tl.store(row_ptr + cols, d_z.to(row_ptr.dtype.element_ty), eviction_policy="evict_first")
             else:
-                mask = cols < n_cols
-                z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                if HAS_SOFTCAP:
-                    t = _fast_tanh(z * inv_softcap)
-                    s2 = t * softcap_log2e
-                    ds_dz = tl.fma(-t, t, 1.0)
-                else:
-                    s2 = z * log2e
-                    ds_dz = 1.0
-                p_q = tl.clamp(tl.math.exp2(s2 - lse2) * ds_dz * inv_scale_p, 0.0, 448.0)
-                tl.store(out_ptr + cols, p_q.to(tl.float8e4nv), mask=mask, eviction_policy="evict_first")
+                tl.store(row_ptr + cols, d_z.to(row_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
-    @triton.jit
-    def _col_absmax_kernel(w_ptr, stride_row, out_i32_ptr, n_rows, n_cols, BR: tl.constexpr, BC: tl.constexpr):
-        """Coalesced 1-pass column-wise absmax via non-negative IEEE-754 int32 atomic_max (~0.25 ms on [262k, 2816])."""
-        pid_r = tl.program_id(0).to(tl.int64)
-        pid_c = tl.program_id(1).to(tl.int64)
-        rr = pid_r * BR + tl.arange(0, BR)
-        rc = pid_c * BC + tl.arange(0, BC)
-        mask = (rr[:, None] < n_rows) & (rc[None, :] < n_cols)
-        vals = tl.load(
-            w_ptr + rr[:, None] * tl.full((), stride_row, dtype=tl.int64) + rc[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        cmax = tl.max(tl.abs(vals), axis=0)
-        tl.atomic_max(out_i32_ptr + rc, cmax.to(tl.int32, bitcast=True), mask=rc < n_cols)
 
-    @triton.jit
-    def _quant_w_col_transpose_kernel(
-        w_ptr, stride_row, inv_scale_ptr, out_t_ptr, n_rows, n_cols, BR: tl.constexpr, BC: tl.constexpr
-    ):
-        """Fused per-column FP8 quantization + transpose ``W [V, H] -> W_t_fp8 [H, V]`` (~0.40 ms on [262k, 2816])."""
-        pid_r = tl.program_id(0).to(tl.int64)
-        pid_c = tl.program_id(1).to(tl.int64)
-        rr = pid_r * BR + tl.arange(0, BR)
-        rc = pid_c * BC + tl.arange(0, BC)
-        mask = (rr[:, None] < n_rows) & (rc[None, :] < n_cols)
-        inv_sc = tl.load(inv_scale_ptr + rc, mask=rc < n_cols, other=1.0).to(tl.float32)
-        vals = tl.load(
-            w_ptr + rr[:, None] * tl.full((), stride_row, dtype=tl.int64) + rc[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        q = tl.clamp(vals * inv_sc[None, :], -448.0, 448.0).to(tl.float8e4nv)
-        tl.store(
-            out_t_ptr + rc[:, None] * tl.full((), n_rows, dtype=tl.int64) + rr[None, :],
-            tl.trans(q),
-            mask=tl.trans(mask),
-            eviction_policy="evict_first",
-        )
-
-    @triton.jit
-    def _transpose_fp8_kernel(src_ptr, dst_ptr, n_rows, n_cols, BM: tl.constexpr, BN: tl.constexpr):
-        """Tiled shared-memory FP8 transpose ``[M, V] -> [V, M]`` (6.19 TB/s on B200)."""
-        pid_m = tl.program_id(0).to(tl.int64)
-        pid_n = tl.program_id(1).to(tl.int64)
-        rm = pid_m * BM + tl.arange(0, BM)
-        rn = pid_n * BN + tl.arange(0, BN)
-        mask = (rm[:, None] < n_rows) & (rn[None, :] < n_cols)
-        tile = tl.load(
-            src_ptr + rm[:, None] * tl.full((), n_cols, dtype=tl.int64) + rn[None, :],
-            mask=mask,
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            dst_ptr + rn[:, None] * tl.full((), n_rows, dtype=tl.int64) + rm[None, :],
-            tl.trans(tile),
-            mask=tl.trans(mask),
-            eviction_policy="evict_first",
-        )
-
-    @triton.jit
-    def _sub_onehot_dx_kernel(
-        dx_ptr,
-        stride_dx_row,
-        w_ptr,
-        stride_w_row,
-        targets_ptr,
-        scale_p_ptr,
-        scale_w_ptr,
-        ds_dz_y_ptr,
-        hidden,
-        ignore_index,
-        BLOCK_H: tl.constexpr,
-    ):
-        """In-place factored-scale unscaling + exact BF16 1-hot subtraction:
-        ``dx[i, h] = dx[i, h] * (scale_p[i] * scale_w[h]) - ds_dz_y[i] * weight[targets[i], h]`` (~0.025 ms)."""
-        row = tl.program_id(0).to(tl.int64)
-        y = tl.load(targets_ptr + row).to(tl.int64)
-        if y == ignore_index:
+@triton.jit
+def _compact_gather_kernel(
+    x_ptr,
+    stride_x_row,
+    t_ptr,
+    mask_ptr,
+    pos_1based_ptr,
+    out_x_ptr,
+    stride_out_row,
+    out_t_ptr,
+    n_rows,
+    n_valid,
+    n_aligned,
+    hidden,
+    ignore_index,
+    BLOCK_H: tl.constexpr,
+):
+    """Fused compaction gather + optional alignment tail zero-pad in one launch (takes 1-based cumsum ``pos``)."""
+    row = tl.program_id(0).to(tl.int64)
+    if row < n_rows:
+        if tl.load(mask_ptr + row).to(tl.int32) == 0:
             return
-        sc_p = tl.load(scale_p_ptr + row).to(tl.float32)
-        coeff = tl.load(ds_dz_y_ptr + row).to(tl.float32)
-        dx_base = dx_ptr + row * tl.full((), stride_dx_row, dtype=tl.int64)
-        w_base = w_ptr + y * tl.full((), stride_w_row, dtype=tl.int64)
+        dst = tl.load(pos_1based_ptr + row).to(tl.int64) - 1
+        tl.store(out_t_ptr + dst, tl.load(t_ptr + row))
+        src_base = x_ptr + row * tl.full((), stride_x_row, dtype=tl.int64)
+        dst_base = out_x_ptr + dst * tl.full((), stride_out_row, dtype=tl.int64)
         for h_start in range(0, hidden, BLOCK_H):
             cols = h_start + tl.arange(0, BLOCK_H)
             m = cols < hidden
-            sc_w = tl.load(scale_w_ptr + cols, mask=m, other=0.0).to(tl.float32)
-            d_val = tl.load(dx_base + cols, mask=m).to(tl.float32) * (sc_p * sc_w)
-            w_val = tl.load(w_base + cols, mask=m).to(tl.float32)
-            tl.store(dx_base + cols, tl.fma(-coeff, w_val, d_val).to(dx_ptr.dtype.element_ty), mask=m)
-
-    @triton.jit
-    def _scale_rows_and_absmax_kernel(
-        x_ptr,
-        stride_x_row,
-        row_scale_ptr,
-        scalar_ptr,
-        out_fp32_ptr,
-        max_i32_ptr,
-        n_valid_rows,
-        hidden,
-        BLOCK_H: tl.constexpr,
-    ):
-        """Compute ``out_fp32[i] = (scalar * row_scale[i]) * x[i]`` (zero on pad rows >= n_valid_rows) + absmax."""
-        row = tl.program_id(0).to(tl.int64)
-        o_base = out_fp32_ptr + row * tl.full((), hidden, dtype=tl.int64)
-        if row >= n_valid_rows:
-            zero = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            tl.store(dst_base + cols, tl.load(src_base + cols, mask=m), mask=m)
+    else:
+        pad_dst = n_valid + (row - n_rows)
+        if pad_dst < n_aligned:
+            tl.store(out_t_ptr + pad_dst, ignore_index)
+            dst_base = out_x_ptr + pad_dst * tl.full((), stride_out_row, dtype=tl.int64)
+            zero = tl.zeros((BLOCK_H,), dtype=out_x_ptr.dtype.element_ty)
             for h_start in range(0, hidden, BLOCK_H):
                 cols = h_start + tl.arange(0, BLOCK_H)
-                tl.store(o_base + cols, zero, mask=cols < hidden)
-            return
-        sc = tl.load(scalar_ptr).to(tl.float32) * tl.load(row_scale_ptr + row).to(tl.float32)
-        x_base = x_ptr + row * tl.full((), stride_x_row, dtype=tl.int64)
-        rmax = tl.full((), 0.0, dtype=tl.float32)
-        for h_start in range(0, hidden, BLOCK_H):
-            cols = h_start + tl.arange(0, BLOCK_H)
-            m = cols < hidden
-            v = tl.load(x_base + cols, mask=m, other=0.0).to(tl.float32) * sc
-            tl.store(o_base + cols, v, mask=m)
-            rmax = tl.maximum(rmax, tl.max(tl.abs(v), axis=0))
-        tl.atomic_max(max_i32_ptr, rmax.to(tl.int32, bitcast=True))
+                tl.store(dst_base + cols, zero, mask=cols < hidden)
 
-    @triton.jit
-    def _quant_fp32_tensor_transpose_kernel(
-        src_ptr, max_i32_ptr, out_t_ptr, n_rows, n_cols, BM: tl.constexpr, BN: tl.constexpr
-    ):
-        """Quantize ``src_fp32 [M, H]`` with scalar absmax and write col-major FP8 ``out_t [H, M]``."""
-        pid_m = tl.program_id(0).to(tl.int64)
-        pid_n = tl.program_id(1).to(tl.int64)
-        rm = pid_m * BM + tl.arange(0, BM)
-        rn = pid_n * BN + tl.arange(0, BN)
-        mask = (rm[:, None] < n_rows) & (rn[None, :] < n_cols)
-        amax = tl.maximum(tl.load(max_i32_ptr).to(tl.float32, bitcast=True), 1e-30)
-        inv_sc = 448.0 / amax
-        vals = tl.load(src_ptr + rm[:, None] * tl.full((), n_cols, dtype=tl.int64) + rn[None, :], mask=mask, other=0.0)
-        q = tl.clamp(vals * inv_sc, -448.0, 448.0).to(tl.float8e4nv)
-        tl.store(
-            out_t_ptr + rn[:, None] * tl.full((), n_rows, dtype=tl.int64) + rm[None, :],
-            tl.trans(q),
-            mask=tl.trans(mask),
-        )
 
-    @triton.jit
-    def _scale_rows_neg_bf16_kernel(
-        x_ptr,
-        stride_x_row,
-        row_scale_ptr,
-        scalar_ptr,
-        out_ptr,
-        stride_out_row,
-        hidden,
-        BLOCK_H: tl.constexpr,
-    ):
-        """Compute ``out[i] = -(scalar * row_scale[i]) * x[i]`` in BF16 for exact 1-hot ``dW`` scatter."""
-        row = tl.program_id(0).to(tl.int64)
-        sc = -(tl.load(scalar_ptr).to(tl.float32) * tl.load(row_scale_ptr + row).to(tl.float32))
-        x_base = x_ptr + row * tl.full((), stride_x_row, dtype=tl.int64)
-        o_base = out_ptr + row * tl.full((), stride_out_row, dtype=tl.int64)
-        for h_start in range(0, hidden, BLOCK_H):
-            cols = h_start + tl.arange(0, BLOCK_H)
-            m = cols < hidden
-            v = tl.load(x_base + cols, mask=m).to(tl.float32) * sc
-            tl.store(o_base + cols, v.to(out_ptr.dtype.element_ty), mask=m)
-
-    @triton.jit
-    def _compact_gather_kernel(
-        x_ptr,
-        stride_x_row,
-        t_ptr,
-        mask_ptr,
-        pos_1based_ptr,
-        out_x_ptr,
-        stride_out_row,
-        out_t_ptr,
-        n_rows,
-        n_valid,
-        n_aligned,
-        hidden,
-        ignore_index,
-        BLOCK_H: tl.constexpr,
-    ):
-        """Fused compaction gather + optional alignment tail zero-pad in one launch (takes 1-based cumsum ``pos``)."""
-        row = tl.program_id(0).to(tl.int64)
-        if row < n_rows:
-            if tl.load(mask_ptr + row).to(tl.int32) == 0:
-                return
-            dst = tl.load(pos_1based_ptr + row).to(tl.int64) - 1
-            tl.store(out_t_ptr + dst, tl.load(t_ptr + row))
-            src_base = x_ptr + row * tl.full((), stride_x_row, dtype=tl.int64)
-            dst_base = out_x_ptr + dst * tl.full((), stride_out_row, dtype=tl.int64)
+@triton.jit
+def _scatter_uncompact_kernel(
+    mask_ptr,
+    pos_1based_ptr,
+    loss_in_ptr,
+    loss_out_ptr,
+    pred_in_ptr,
+    pred_out_ptr,
+    dx_in_ptr,
+    stride_dx_in,
+    dx_out_ptr,
+    stride_dx_out,
+    hidden,
+    HAS_PRED: tl.constexpr,
+    HAS_DX: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Fused scatter of compacted (loss, pred, dx) back to full [N] layout with ignored rows zeroed/-1."""
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(mask_ptr + row).to(tl.int32) != 0:
+        src = tl.load(pos_1based_ptr + row).to(tl.int64) - 1
+        tl.store(loss_out_ptr + row, tl.load(loss_in_ptr + src))
+        if HAS_PRED:
+            tl.store(pred_out_ptr + row, tl.load(pred_in_ptr + src))
+        if HAS_DX:
+            src_base = dx_in_ptr + src * tl.full((), stride_dx_in, dtype=tl.int64)
+            dst_base = dx_out_ptr + row * tl.full((), stride_dx_out, dtype=tl.int64)
             for h_start in range(0, hidden, BLOCK_H):
                 cols = h_start + tl.arange(0, BLOCK_H)
                 m = cols < hidden
                 tl.store(dst_base + cols, tl.load(src_base + cols, mask=m), mask=m)
-        else:
-            pad_dst = n_valid + (row - n_rows)
-            if pad_dst < n_aligned:
-                tl.store(out_t_ptr + pad_dst, ignore_index)
-                dst_base = out_x_ptr + pad_dst * tl.full((), stride_out_row, dtype=tl.int64)
-                zero = tl.zeros((BLOCK_H,), dtype=out_x_ptr.dtype.element_ty)
-                for h_start in range(0, hidden, BLOCK_H):
-                    cols = h_start + tl.arange(0, BLOCK_H)
-                    tl.store(dst_base + cols, zero, mask=cols < hidden)
+    else:
+        tl.store(loss_out_ptr + row, 0.0)
+        if HAS_PRED:
+            tl.store(pred_out_ptr + row, -1)
+        if HAS_DX:
+            dst_base = dx_out_ptr + row * tl.full((), stride_dx_out, dtype=tl.int64)
+            zero = tl.zeros((BLOCK_H,), dtype=dx_out_ptr.dtype.element_ty)
+            for h_start in range(0, hidden, BLOCK_H):
+                cols = h_start + tl.arange(0, BLOCK_H)
+                tl.store(dst_base + cols, zero, mask=cols < hidden)
 
-    @triton.jit
-    def _scatter_uncompact_kernel(
-        mask_ptr,
-        pos_1based_ptr,
-        loss_in_ptr,
-        loss_out_ptr,
-        pred_in_ptr,
-        pred_out_ptr,
-        dx_in_ptr,
-        stride_dx_in,
-        dx_out_ptr,
-        stride_dx_out,
-        hidden,
-        HAS_PRED: tl.constexpr,
-        HAS_DX: tl.constexpr,
-        BLOCK_H: tl.constexpr,
-    ):
-        """Fused scatter of compacted (loss, pred, dx) back to full [N] layout with ignored rows zeroed/-1."""
-        row = tl.program_id(0).to(tl.int64)
-        if tl.load(mask_ptr + row).to(tl.int32) != 0:
-            src = tl.load(pos_1based_ptr + row).to(tl.int64) - 1
-            tl.store(loss_out_ptr + row, tl.load(loss_in_ptr + src))
-            if HAS_PRED:
-                tl.store(pred_out_ptr + row, tl.load(pred_in_ptr + src))
-            if HAS_DX:
-                src_base = dx_in_ptr + src * tl.full((), stride_dx_in, dtype=tl.int64)
-                dst_base = dx_out_ptr + row * tl.full((), stride_dx_out, dtype=tl.int64)
-                for h_start in range(0, hidden, BLOCK_H):
-                    cols = h_start + tl.arange(0, BLOCK_H)
-                    m = cols < hidden
-                    tl.store(dst_base + cols, tl.load(src_base + cols, mask=m), mask=m)
-        else:
-            tl.store(loss_out_ptr + row, 0.0)
-            if HAS_PRED:
-                tl.store(pred_out_ptr + row, -1)
-            if HAS_DX:
-                dst_base = dx_out_ptr + row * tl.full((), stride_dx_out, dtype=tl.int64)
-                zero = tl.zeros((BLOCK_H,), dtype=dx_out_ptr.dtype.element_ty)
-                for h_start in range(0, hidden, BLOCK_H):
-                    cols = h_start + tl.arange(0, BLOCK_H)
-                    tl.store(dst_base + cols, zero, mask=cols < hidden)
 
-    @triton.jit
-    def _scale_bf16_kernel(x_ptr, scale_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
-        """Fused fp32-scaled cast ``out = (x.float() * scale).to(x.dtype)`` with zero fp32 temporary buffer."""
-        pid = tl.program_id(0).to(tl.int64)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < n_elements
-        scale = tl.load(scale_ptr).to(tl.float32)
-        val = tl.load(x_ptr + offs, mask=mask).to(tl.float32) * scale
-        tl.store(out_ptr + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
+@triton.jit
+def _scale_bf16_kernel(x_ptr, scale_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    """Fused fp32-scaled cast ``out = (x.float() * scale).to(x.dtype)`` with zero fp32 temporary buffer."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    scale = tl.load(scale_ptr).to(tl.float32)
+    val = tl.load(x_ptr + offs, mask=mask).to(tl.float32) * scale
+    tl.store(out_ptr + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def _scale_in_fp32(x: Tensor, scale_fp32: Tensor) -> Tensor:
     """Compute ``(x.float() * scale_fp32).to(x.dtype)`` in one Triton pass on CUDA (zero fp32 temp allocation)."""
-    if _HAS_TRITON and x.is_cuda and x.is_contiguous():
+    if x.is_cuda and x.is_contiguous():
         out = torch.empty_like(x)
         n = x.numel()
         if n > 0:
@@ -647,8 +293,6 @@ def inplace_softcap_cross_entropy(
 ) -> None:
     """In-place softcapped cross-entropy over ``logits [M, V]``: writes per-row fp32 loss into ``loss_out [M]``,
     optional argmax into ``predicted_out [M]``, and (when ``compute_grad``) overwrites ``logits`` with ``dL/dlogits``."""
-    if not _HAS_TRITON:
-        raise RuntimeError("inplace_softcap_cross_entropy requires triton on a CUDA device")
     if logits.dim() != 2 or not logits.is_cuda or logits.stride(-1) != 1:
         raise ValueError(
             f"logits must be a 2D row-contiguous CUDA tensor, got shape={tuple(logits.shape)} "
@@ -691,100 +335,10 @@ def inplace_softcap_cross_entropy(
     )
 
 
-def _quantize_weight_colwise_fp8(weight: Tensor) -> tuple[Tensor, Tensor]:
-    """Quantize ``weight [V, H]`` per column into col-major ``W_cm_fp8 [V, H]`` + ``scale_w [H]`` (~0.65 ms)."""
-    vocab, hidden = weight.shape
-    device = weight.device
-    max_i32 = torch.zeros((hidden,), device=device, dtype=torch.int32)
-    _col_absmax_kernel[(triton.cdiv(vocab, 256), triton.cdiv(hidden, 64))](
-        weight, weight.stride(0), max_i32, vocab, hidden, BR=256, BC=64, num_warps=8
-    )
-    col_max = max_i32.view(torch.float32).clamp(min=1e-12)
-    scale_w = col_max * (1.0 / 448.0)
-    inv_scale_w = 448.0 / col_max
-
-    w_t_fp8 = torch.empty((hidden, vocab), device=device, dtype=torch.float8_e4m3fn)
-    _quant_w_col_transpose_kernel[(triton.cdiv(vocab, 128), triton.cdiv(hidden, 64))](
-        weight, weight.stride(0), inv_scale_w, w_t_fp8, vocab, hidden, BR=128, BC=64, num_warps=8
-    )
-    return w_t_fp8.T, scale_w
-
-
-def _fp8_dw_finalize(
-    p_fp8: Tensor,
-    x_chunk: Tensor,
-    targets_chunk: Tensor,
-    scale_p: Tensor,
-    ds_dz_y: Tensor,
-    dloss: Tensor,
-    weight_dtype: torch.dtype,
-    *,
-    ignore_index: int,
-) -> Tensor:
-    """Compute exact-1-hot absorbed-scale tensorwise FP8 ``dW = P.T @ (dloss * x) - scatter(dloss * ds_dz_y * x)``."""
-    m_fp8, vocab = p_fp8.shape
-    n_rows, hidden = x_chunk.shape
-    device = p_fp8.device
-    dloss_fp32 = dloss.float()
-
-    # 1. Tiled 128x128 shared-memory FP8 transpose: [m_fp8, V] -> [V, m_fp8] (6.19 TB/s on B200).
-    p_t_fp8 = torch.empty((vocab, m_fp8), device=device, dtype=torch.float8_e4m3fn)
-    _transpose_fp8_kernel[(triton.cdiv(m_fp8, 128), triton.cdiv(vocab, 128))](
-        p_fp8, p_t_fp8, m_fp8, vocab, BM=128, BN=128, num_warps=8
-    )
-
-    # 2. Absorb (dloss * scale_p[i]) into x[i] (zero-padded to m_fp8) and quantize tensorwise to col-major FP8.
-    x_tilde_fp32 = torch.empty((m_fp8, hidden), device=device, dtype=torch.float32)
-    max_i32 = torch.zeros((), device=device, dtype=torch.int32)
-    block_h = min(1024, triton.next_power_of_2(max(hidden, 16)))
-    _scale_rows_and_absmax_kernel[(m_fp8,)](
-        x_chunk,
-        x_chunk.stride(0),
-        scale_p,
-        dloss_fp32,
-        x_tilde_fp32,
-        max_i32,
-        n_rows,
-        hidden,
-        BLOCK_H=block_h,
-        num_warps=8 if block_h >= 512 else 4,
-    )
-    xt_t_fp8 = torch.empty((hidden, m_fp8), device=device, dtype=torch.float8_e4m3fn)
-    _quant_fp32_tensor_transpose_kernel[(triton.cdiv(m_fp8, 64), triton.cdiv(hidden, 64))](
-        x_tilde_fp32, max_i32, xt_t_fp8, m_fp8, hidden, BM=64, BN=64, num_warps=4
-    )
-    scale_xt = max_i32.view(torch.float32).clamp(min=1e-30) * (1.0 / 448.0)
-    scale_one = torch.ones((), device=device, dtype=torch.float32)
-
-    # 3. 128-aligned tensorwise FP8 dW GEMM (4,390 TFLOPS on B200!) + in-place exact BF16 1-hot subtraction.
-    dw = torch._scaled_mm(
-        p_t_fp8,
-        xt_t_fp8.T,
-        scale_a=scale_one,
-        scale_b=scale_xt,
-        out_dtype=weight_dtype,
-        use_fast_accum=True,
-    )
-    neg_x_1hot = torch.empty_like(x_chunk)
-    _scale_rows_neg_bf16_kernel[(n_rows,)](
-        x_chunk,
-        x_chunk.stride(0),
-        ds_dz_y,
-        dloss_fp32,
-        neg_x_1hot,
-        neg_x_1hot.stride(0),
-        hidden,
-        BLOCK_H=block_h,
-        num_warps=8 if block_h >= 512 else 4,
-    )
-    safe_targets = torch.where(targets_chunk == ignore_index, 0, targets_chunk)
-    dw.index_add_(0, safe_targets, neg_x_1hot if neg_x_1hot.dtype == dw.dtype else neg_x_1hot.to(dw.dtype))
-    return dw
-
-
 @functools.lru_cache(maxsize=1)
 def _quack_dw_ops() -> tuple[object, object, object] | None:
     """Return ``(gemm, gemm_add, gemm_add_inplace)`` from ``quack.gemm_interface`` when installed, else ``None``."""
+    silence_cute_dsl_deprecations()
     try:
         from quack.gemm_interface import gemm, gemm_add, gemm_add_inplace  # noqa: PLC0415 - optional SM100 dep
     except ImportError:
@@ -828,14 +382,13 @@ def _dw_gemm_store(
     dw_fp32: Tensor,
     *,
     use_quack: bool | None,
-    tuned: bool,
 ) -> None:
     """First-chunk write ``dw_fp32 = dlogits_chunk.T @ x_chunk`` without reading zeros from ``dw_fp32``."""
     chunk_len, vocab = dlogits_chunk.shape
     hidden = x_chunk.shape[1]
     if _can_use_quack_dw(chunk_len, hidden, vocab, x_chunk.dtype, x_chunk.device, use_quack=use_quack):
         quack_gemm, _, _ = _quack_dw_ops()
-        quack_gemm(dlogits_chunk.T, x_chunk, out=dw_fp32, tuned=tuned)
+        quack_gemm(dlogits_chunk.T, x_chunk, out=dw_fp32)
     else:
         dw_fp32.copy_(torch.mm(dlogits_chunk.T, x_chunk))
 
@@ -846,14 +399,13 @@ def _dw_gemm_add_inplace(
     dw_fp32: Tensor,
     *,
     use_quack: bool | None,
-    tuned: bool,
 ) -> None:
     """Middle-chunk accumulate ``dw_fp32 += dlogits_chunk.T @ x_chunk`` in fp32."""
     chunk_len, vocab = dlogits_chunk.shape
     hidden = x_chunk.shape[1]
     if _can_use_quack_dw(chunk_len, hidden, vocab, x_chunk.dtype, x_chunk.device, use_quack=use_quack):
         _, _, quack_gemm_add_inplace = _quack_dw_ops()
-        quack_gemm_add_inplace(dlogits_chunk.T, x_chunk, dw_fp32, tuned=tuned)
+        quack_gemm_add_inplace(dlogits_chunk.T, x_chunk, dw_fp32)
     else:
         dw_fp32.add_(torch.mm(dlogits_chunk.T, x_chunk))
 
@@ -866,7 +418,6 @@ def _dw_gemm_finalize(
     weight_dtype: torch.dtype,
     *,
     use_quack: bool | None,
-    tuned: bool,
 ) -> Tensor:
     """Finish deferred last-chunk ``dW`` with upstream ``dloss`` scaling and single downcast to ``weight_dtype``."""
     chunk_len, vocab = last_dlogits_chunk.shape
@@ -877,7 +428,7 @@ def _dw_gemm_finalize(
     dloss_fp32 = dloss.float()
 
     if dw_fp32 is None:
-        if last_x_chunk.dtype == torch.bfloat16 and weight_dtype == torch.bfloat16 and not (use_quack and tuned):
+        if last_x_chunk.dtype == torch.bfloat16 and weight_dtype == torch.bfloat16:
             scaled_x = _scale_in_fp32(last_x_chunk, dloss_fp32)
             return torch.mm(last_dlogits_chunk.T, scaled_x)
         if can_quack:
@@ -887,7 +438,6 @@ def _dw_gemm_finalize(
                 last_x_chunk,
                 out_dtype=weight_dtype,
                 alpha=dloss_fp32,
-                tuned=tuned,
             )
         if last_x_chunk.dtype == torch.bfloat16:
             scaled_x = _scale_in_fp32(last_x_chunk, dloss_fp32)
@@ -904,7 +454,6 @@ def _dw_gemm_finalize(
                 dw_fp32,
                 alpha=dloss_fp32,
                 beta=dloss_fp32,
-                tuned=tuned,
             )
             return dw_fp32
         return quack_gemm_add(
@@ -914,7 +463,6 @@ def _dw_gemm_finalize(
             alpha=dloss_fp32,
             beta=dloss_fp32,
             out_dtype=weight_dtype,
-            tuned=tuned,
         )
 
     dw_fp32.add_(torch.mm(last_dlogits_chunk.T, last_x_chunk))
@@ -952,9 +500,6 @@ def _chunked_linear_ce_fwd(
     need_dw: bool,
     return_predicted_tokens: bool,
     use_quack: bool | None,
-    tuned: bool,
-    fp8_bwd: bool | None = None,
-    weight_dtype: torch.dtype | None = None,
 ) -> tuple[
     Tensor,
     Tensor | None,
@@ -962,99 +507,15 @@ def _chunked_linear_ce_fwd(
     Tensor | None,
     Tensor | None,
     Tensor | None,
-    tuple[Tensor, Tensor, Tensor, Tensor, Tensor] | None,
 ]:
-    """Chunked forward pass reusing a single ``[eff_chunk, V]`` scratch buffer; uses exact-1-hot FP8 bwd when optimal."""
+    """Chunked forward pass reusing a single ``[eff_chunk, V]`` scratch buffer."""
     n_rows, hidden = x.shape
     vocab = weight.shape[0]
     device = x.device
-    eff_w_dtype = weight_dtype or weight.dtype
     num_chunks, eff_chunk = _plan_chunks(n_rows, chunk_size, ref_rows=ref_rows)
     compute_grad = need_dx or need_dw
 
-    # Exact-1-hot + factored-scale tensorwise FP8 backward (pure BF16 fwd, five-nines dx/dw parity, ~4,390 TFLOPS).
-    if compute_grad and _supports_fp8_bwd(
-        n_rows, hidden, vocab, x.dtype, eff_w_dtype, device, num_chunks=num_chunks, fp8_bwd=fp8_bwd
-    ):
-        # Decoupled FP8 alignment: keep BF16 fwd + CE at n_rows (zero extra FLOPs), pad only P_fp8 to 128-row
-        # multiple (16-row for small test shapes) so cuBLASLt's 128x256_128x6 SM100 FP8 kernel never falls off TMA.
-        fp8_align = _FP8_K_ALIGN if n_rows >= _FP8_K_ALIGN else _FP8_ALIGN
-        m_fp8 = ((n_rows + fp8_align - 1) // fp8_align) * fp8_align
-
-        loss_rows = torch.empty(n_rows, device=device, dtype=torch.float32)
-        predicted = torch.empty(n_rows, device=device, dtype=torch.int64) if return_predicted_tokens else None
-        logits_buf = torch.empty((n_rows, vocab), device=device, dtype=x.dtype)
-        torch.mm(x, weight.mT, out=logits_buf)
-
-        p_fp8 = torch.empty((m_fp8, vocab), device=device, dtype=torch.float8_e4m3fn)
-        if m_fp8 > n_rows:
-            p_fp8[n_rows:].zero_()
-        scale_p = torch.empty((n_rows,), device=device, dtype=torch.float32)
-        ds_dz_y = torch.empty((n_rows,), device=device, dtype=torch.float32)
-
-        block_v, num_warps = _ce_launch_config(vocab)
-        has_softcap = softcap is not None
-        cap_val = float(softcap) if has_softcap else 1.0
-        inv_cap = 1.0 / cap_val if has_softcap else 1.0
-        _ce_emit_fp8_kernel[(n_rows,)](
-            logits_buf,
-            logits_buf.stride(0),
-            p_fp8,
-            p_fp8.stride(0),
-            targets,
-            loss_rows,
-            predicted if predicted is not None else targets,
-            scale_p,
-            ds_dz_y,
-            vocab,
-            ignore_index,
-            cap_val,
-            inv_cap,
-            HAS_SOFTCAP=has_softcap,
-            RETURN_PREDICTED=predicted is not None,
-            EVEN_V=(vocab % block_v == 0),
-            BLOCK_V=block_v,
-            STAGES=_CE_NUM_STAGES,
-            num_warps=num_warps,
-        )
-        # Release the 2x larger BF16 logits buffer immediately before dx GEMM and backward storage.
-        del logits_buf
-
-        dx: Tensor | None = None
-        if need_dx:
-            w_cm_fp8, scale_w = _quantize_weight_colwise_fp8(weight)
-            scale_one = torch.ones((), device=device, dtype=torch.float32)
-            # Factor scale_p[i] and scale_w[h] outside the V-contraction -> unlocks tensorwise SM100 FP8 (~4,390T)!
-            dx_full = torch._scaled_mm(
-                p_fp8,
-                w_cm_fp8,
-                scale_a=scale_one,
-                scale_b=scale_one,
-                out_dtype=x.dtype,
-                use_fast_accum=True,
-            )
-            del w_cm_fp8
-            dx = dx_full[:n_rows] if m_fp8 > n_rows else dx_full
-            block_h = min(1024, triton.next_power_of_2(max(hidden, 16)))
-            _sub_onehot_dx_kernel[(n_rows,)](
-                dx,
-                dx.stride(0),
-                weight,
-                weight.stride(0),
-                targets,
-                scale_p,
-                scale_w,
-                ds_dz_y,
-                hidden,
-                ignore_index,
-                BLOCK_H=block_h,
-                num_warps=8 if block_h >= 512 else 4,
-            )
-
-        fp8_dw_state = (p_fp8, x, targets, scale_p, ds_dz_y) if need_dw else None
-        return loss_rows, predicted, dx, None, None, None, fp8_dw_state
-
-    # Pure BF16/FP32 path (small M < 2048, multi-chunk 64k+ via quack fp32 dW, non-BF16, eval, or fp8_bwd=False).
+    # Pure BF16/FP32 path (multi-chunk 64k+ via quack fp32 dW).
     loss_rows = torch.empty(n_rows, device=device, dtype=torch.float32)
     predicted = torch.empty(n_rows, device=device, dtype=torch.int64) if return_predicted_tokens else None
     logits_buf = torch.empty((min(eff_chunk, n_rows), vocab), device=device, dtype=x.dtype)
@@ -1097,12 +558,12 @@ def _chunked_linear_ce_fwd(
             last_x_chunk = x_chunk
         elif i == 0:
             assert dw_fp32 is not None
-            _dw_gemm_store(logits_chunk, x_chunk, dw_fp32, use_quack=use_quack, tuned=tuned)
+            _dw_gemm_store(logits_chunk, x_chunk, dw_fp32, use_quack=use_quack)
         else:
             assert dw_fp32 is not None
-            _dw_gemm_add_inplace(logits_chunk, x_chunk, dw_fp32, use_quack=use_quack, tuned=tuned)
+            _dw_gemm_add_inplace(logits_chunk, x_chunk, dw_fp32, use_quack=use_quack)
 
-    return loss_rows, predicted, dx, dw_fp32, last_dlogits_chunk, last_x_chunk, None
+    return loss_rows, predicted, dx, dw_fp32, last_dlogits_chunk, last_x_chunk
 
 
 def _run_compacted_and_balanced_fwd(
@@ -1119,8 +580,6 @@ def _run_compacted_and_balanced_fwd(
     compact_ignored: bool,
     row_rebalancer: object | None,
     use_quack: bool | None,
-    tuned: bool,
-    fp8_bwd: bool | None = None,
     weight_dtype: torch.dtype | None = None,
 ) -> tuple[
     Tensor,
@@ -1129,14 +588,13 @@ def _run_compacted_and_balanced_fwd(
     Tensor | None,
     Tensor | None,
     Tensor | None,
-    tuple[Tensor, Tensor, Tensor, Tensor, Tensor] | None,
 ]:
     """Optionally compact out ignored rows and rebalance supervised tokens across DP ranks before chunked linear CE."""
     n_rows, hidden = x_2d.shape
     vocab = w_2d.shape[0]
     device = x_2d.device
-    use_triton_gather = _HAS_TRITON and x_2d.is_cuda
-    # Keep BF16 fwd/CE at 8-element TMA alignment (FP8 backward pads only P_fp8 to 128-row multiples internally).
+    use_triton_gather = x_2d.is_cuda
+    # Keep BF16 fwd/CE at 8-element TMA alignment.
     row_align = _QUACK_ALIGN
 
     valid_mask: Tensor | None = None
@@ -1224,14 +682,14 @@ def _run_compacted_and_balanced_fwd(
         pred_out = torch.full((n_rows,), -1, device=device, dtype=torch.int64) if return_predicted_tokens else None
         dx_out = torch.zeros_like(x_2d) if need_dx else None
         dw_zero = torch.zeros((vocab, hidden), device=device, dtype=weight_dtype or w_2d.dtype) if need_dw else None
-        return loss_rows_out, pred_out, dx_out, dw_zero, None, None, None
+        return loss_rows_out, pred_out, dx_out, dw_zero, None, None
 
     if pre_aligned:
         x_aligned, t_aligned = x_work, t_work
     else:
         x_aligned, t_aligned, pad = _pad_rows_to_align(x_work, t_work, ignore_index, align=row_align)
 
-    loss_a, pred_a, dx_a, dw_fp32, last_dlogits, last_x, fp8_dw_state = _chunked_linear_ce_fwd(
+    loss_a, pred_a, dx_a, dw_fp32, last_dlogits, last_x = _chunked_linear_ce_fwd(
         x_aligned,
         w_2d,
         t_aligned,
@@ -1243,9 +701,6 @@ def _run_compacted_and_balanced_fwd(
         need_dw=need_dw,
         return_predicted_tokens=return_predicted_tokens,
         use_quack=use_quack,
-        tuned=tuned,
-        fp8_bwd=fp8_bwd,
-        weight_dtype=weight_dtype,
     )
 
     loss_work = loss_a[:work_rows] if pad else loss_a
@@ -1257,13 +712,13 @@ def _run_compacted_and_balanced_fwd(
         loss_work, pred_work, dx_work = row_rebalancer.gather(loss_work, pred_work, dx_work, rebalance_state)
 
     if not is_compacted:
-        return loss_work, pred_work, dx_work, dw_fp32, last_dlogits, last_x, fp8_dw_state
+        return loss_work, pred_work, dx_work, dw_fp32, last_dlogits, last_x
 
     if n_valid == 0:
         loss_full = torch.zeros((n_rows,), device=device, dtype=torch.float32)
         pred_full = torch.full((n_rows,), -1, device=device, dtype=torch.int64) if pred_work is not None else None
         dx_full = torch.zeros_like(x_2d) if dx_work is not None else None
-        return loss_full, pred_full, dx_full, dw_fp32, last_dlogits, last_x, fp8_dw_state
+        return loss_full, pred_full, dx_full, dw_fp32, last_dlogits, last_x
 
     if use_triton_gather:
         assert valid_mask is not None and pos_1based is not None
@@ -1288,7 +743,7 @@ def _run_compacted_and_balanced_fwd(
             BLOCK_H=block_h,
             num_warps=8 if block_h >= 512 else 4,
         )
-        return loss_full, pred_full, dx_full, dw_fp32, last_dlogits, last_x, fp8_dw_state
+        return loss_full, pred_full, dx_full, dw_fp32, last_dlogits, last_x
 
     assert valid_idx_cpu is not None
     loss_full = torch.zeros((n_rows,), device=device, dtype=torch.float32)
@@ -1304,13 +759,47 @@ def _run_compacted_and_balanced_fwd(
         dx_full = torch.zeros_like(x_2d)
         dx_full.index_copy_(0, valid_idx_cpu, dx_work)
 
-    return loss_full, pred_full, dx_full, dw_fp32, last_dlogits, last_x, fp8_dw_state
+    return loss_full, pred_full, dx_full, dw_fp32, last_dlogits, last_x
 
 
 def _resolve_compute_dtype(x: Tensor, weight: Tensor) -> torch.dtype:
     if torch.is_autocast_enabled("cuda"):
         return torch.get_autocast_dtype("cuda")
     return torch.promote_types(x.dtype, weight.dtype)
+
+
+def _prepare_inputs(
+    x: Tensor, weight: Tensor, targets: Tensor, compute_dtype: torch.dtype
+) -> tuple[Tensor, Tensor, Tensor]:
+    x_2d = x.reshape(-1, x.shape[-1])
+    if x_2d.dtype != compute_dtype:
+        x_2d = x_2d.to(compute_dtype)
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    w_2d = weight.to(compute_dtype) if weight.dtype != compute_dtype else weight
+    if w_2d.stride(-1) != 1:
+        w_2d = w_2d.contiguous()
+    targets_1d = targets.reshape(-1)
+    if not targets_1d.is_contiguous():
+        targets_1d = targets_1d.contiguous()
+    return x_2d, w_2d, targets_1d
+
+
+def _reduce_loss(
+    loss_rows: Tensor,
+    targets_1d: Tensor,
+    num_items_in_batch: Tensor | None,
+    ignore_index: int,
+    reduction: Literal["sum", "mean"],
+) -> tuple[Tensor, Tensor | None]:
+    loss_sum = loss_rows.sum()
+    if num_items_in_batch is not None:
+        denom = num_items_in_batch.to(device=loss_sum.device, dtype=torch.float32).clamp(min=1.0)
+        return loss_sum / denom, 1.0 / denom
+    if reduction == "sum":
+        return loss_sum, None
+    denom = (targets_1d != ignore_index).sum().clamp(min=1).float()
+    return loss_sum / denom, 1.0 / denom
 
 
 class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
@@ -1333,8 +822,6 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
         compact_ignored: bool = True,
         row_rebalancer: object | None = None,
         use_quack: bool | None = None,
-        tuned: bool = False,
-        fp8_bwd: bool | None = False,
     ) -> tuple[Tensor, Tensor | None]:
         x_dtype = x.dtype
         weight_dtype = weight.dtype
@@ -1342,101 +829,43 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
         need_dw = weight.requires_grad
 
         batch_shape = x.shape[:-1]
-        x_2d = x.reshape(-1, x.shape[-1])
-        if x_2d.dtype != compute_dtype:
-            x_2d = x_2d.to(compute_dtype)
-        if not x_2d.is_contiguous():
-            x_2d = x_2d.contiguous()
-
-        w_2d = weight
-        if w_2d.dtype != compute_dtype:
-            w_2d = w_2d.to(compute_dtype)
-        if w_2d.stride(-1) != 1:
-            w_2d = w_2d.contiguous()
-
-        targets_1d = targets.reshape(-1)
-        if not targets_1d.is_contiguous():
-            targets_1d = targets_1d.contiguous()
+        x_2d, w_2d, targets_1d = _prepare_inputs(x, weight, targets, compute_dtype)
 
         effective_rebalancer = (
             row_rebalancer if (reduction == "sum" or num_items_in_batch is not None or not need_dw) else None
         )
-        loss_rows, predicted, dx, dw_fp32, last_dlogits_chunk, last_x_chunk, fp8_dw_state = (
-            _run_compacted_and_balanced_fwd(
-                x_2d,
-                w_2d,
-                targets_1d,
-                chunk_size=chunk_size,
-                ignore_index=ignore_index,
-                softcap=softcap,
-                need_dx=need_dx,
-                need_dw=need_dw,
-                return_predicted_tokens=return_predicted_tokens,
-                compact_ignored=compact_ignored,
-                row_rebalancer=effective_rebalancer,
-                use_quack=use_quack,
-                tuned=tuned,
-                fp8_bwd=fp8_bwd,
-                weight_dtype=weight_dtype,
-            )
+        loss_rows, predicted, dx, dw_fp32, last_dlogits_chunk, last_x_chunk = _run_compacted_and_balanced_fwd(
+            x_2d,
+            w_2d,
+            targets_1d,
+            chunk_size=chunk_size,
+            ignore_index=ignore_index,
+            softcap=softcap,
+            need_dx=need_dx,
+            need_dw=need_dw,
+            return_predicted_tokens=return_predicted_tokens,
+            compact_ignored=compact_ignored,
+            row_rebalancer=effective_rebalancer,
+            use_quack=use_quack,
+            weight_dtype=weight_dtype,
         )
 
-        loss_sum = loss_rows.sum()
-        if num_items_in_batch is not None:
-            denom = num_items_in_batch.to(device=loss_sum.device, dtype=torch.float32).clamp(min=1.0)
-            loss = loss_sum / denom
-            loss_scale: Tensor | None = 1.0 / denom
-        elif reduction == "sum":
-            loss = loss_sum
-            loss_scale = None
-        else:
-            denom = (targets_1d != ignore_index).sum().clamp(min=1).float()
-            loss = loss_sum / denom
-            loss_scale = 1.0 / denom
+        loss, loss_scale = _reduce_loss(loss_rows, targets_1d, num_items_in_batch, ignore_index, reduction)
 
         if predicted is not None:
             ctx.mark_non_differentiable(predicted)
 
-        if fp8_dw_state is not None:
-            p_fp8, x_fp8_src, t_fp8_src, scale_p, ds_dz_y = fp8_dw_state
-        else:
-            p_fp8 = x_fp8_src = t_fp8_src = scale_p = ds_dz_y = None
-
-        ctx.save_for_backward(
-            dx,
-            dw_fp32,
-            last_dlogits_chunk,
-            last_x_chunk,
-            loss_scale,
-            p_fp8,
-            x_fp8_src,
-            t_fp8_src,
-            scale_p,
-            ds_dz_y,
-        )
+        ctx.save_for_backward(dx, dw_fp32, last_dlogits_chunk, last_x_chunk, loss_scale)
         ctx.batch_shape = batch_shape
         ctx.x_dtype = x_dtype
         ctx.weight_dtype = weight_dtype
-        ctx.ignore_index = ignore_index
         ctx.use_quack = use_quack
-        ctx.tuned = tuned
         return loss, predicted
 
     @staticmethod
     @custom_bwd(device_type="cuda")
     def backward(ctx, dloss: Tensor, _dpredicted: Tensor | None):
-        (
-            dx,
-            dw_fp32,
-            last_dlogits_chunk,
-            last_x_chunk,
-            loss_scale,
-            p_fp8,
-            x_fp8_src,
-            t_fp8_src,
-            scale_p,
-            ds_dz_y,
-        ) = ctx.saved_tensors
+        dx, dw_fp32, last_dlogits_chunk, last_x_chunk, loss_scale = ctx.saved_tensors
         scale = dloss if loss_scale is None else dloss * loss_scale
 
         if dx is not None:
@@ -1446,19 +875,7 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
                 dx = dx.to(ctx.x_dtype)
 
         dw: Tensor | None = None
-        if p_fp8 is not None:
-            assert x_fp8_src is not None and t_fp8_src is not None and scale_p is not None and ds_dz_y is not None
-            dw = _fp8_dw_finalize(
-                p_fp8,
-                x_fp8_src,
-                t_fp8_src,
-                scale_p,
-                ds_dz_y,
-                scale,
-                ctx.weight_dtype,
-                ignore_index=ctx.ignore_index,
-            )
-        elif last_dlogits_chunk is not None:
+        if last_dlogits_chunk is not None:
             assert last_x_chunk is not None
             dw = _dw_gemm_finalize(
                 last_dlogits_chunk,
@@ -1467,12 +884,11 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
                 scale,
                 ctx.weight_dtype,
                 use_quack=ctx.use_quack,
-                tuned=ctx.tuned,
             )
         elif dw_fp32 is not None:
             dw = dw_fp32 if dw_fp32.dtype == ctx.weight_dtype else dw_fp32.to(ctx.weight_dtype)
 
-        return dx, dw, None, None, None, None, None, None, None, None, None, None, None, None, None
+        return dx, dw, None, None, None, None, None, None, None, None, None, None, None
 
 
 def chunked_linear_cross_entropy(
@@ -1489,8 +905,6 @@ def chunked_linear_cross_entropy(
     compact_ignored: bool = True,
     row_rebalancer: object | None = None,
     use_quack: bool | None = None,
-    tuned: bool = False,
-    fp8_bwd: bool | None = False,
 ) -> tuple[Tensor, Tensor | None]:
     """Chunked ``lm_head`` projection + optional logit softcap + cross-entropy with deferred last-chunk ``dW``.
 
@@ -1513,10 +927,6 @@ def chunked_linear_cross_entropy(
             ranks via ``all_to_all_single``.
         use_quack: ``None`` auto-selects ``quack.gemm_interface`` on multi-chunk ``dW`` when installed and 8-aligned;
             ``False`` forces the cuBLASLt PyTorch fallback; ``True`` enables ``quack`` whenever aligned.
-        tuned: passed through to ``quack`` GEMMs when active (default ``False`` to avoid multi-minute autotuning).
-        fp8_bwd: ``False`` (default) forces pure BF16 backward; ``True`` explicitly enables the exact-1-hot
-            absorbed-scale FP8 backward on SM100+ whenever shapes are 16-aligned; ``None`` auto-enables it on SM100+
-            single-chunk BF16 runs with ``M >= 1024``.
 
     Returns:
         ``(loss, predicted_tokens)`` where ``loss`` is a scalar fp32 tensor and ``predicted_tokens`` is ``[N]`` int64
@@ -1556,15 +966,7 @@ def chunked_linear_cross_entropy(
     compute_dtype = _resolve_compute_dtype(hidden, weight)
 
     if not torch.is_grad_enabled() or not (hidden.requires_grad or weight.requires_grad):
-        x_2d = hidden.reshape(-1, hidden.shape[-1])
-        if x_2d.dtype != compute_dtype:
-            x_2d = x_2d.to(compute_dtype)
-        if not x_2d.is_contiguous():
-            x_2d = x_2d.contiguous()
-        w_2d = weight.to(compute_dtype) if weight.dtype != compute_dtype else weight
-        if w_2d.stride(-1) != 1:
-            w_2d = w_2d.contiguous()
-        targets_1d = targets.reshape(-1).contiguous()
+        x_2d, w_2d, targets_1d = _prepare_inputs(hidden, weight, targets, compute_dtype)
         loss_rows, predicted, *_ = _run_compacted_and_balanced_fwd(
             x_2d,
             w_2d,
@@ -1578,16 +980,9 @@ def chunked_linear_cross_entropy(
             compact_ignored=compact_ignored,
             row_rebalancer=row_rebalancer,
             use_quack=use_quack,
-            tuned=tuned,
-            fp8_bwd=False,
         )
-        loss_sum = loss_rows.sum()
-        if num_items_t is not None:
-            return loss_sum / num_items_t.to(device=loss_sum.device, dtype=torch.float32).clamp(min=1.0), predicted
-        if reduction == "sum":
-            return loss_sum, predicted
-        denom = (targets_1d != ignore_index).sum().clamp(min=1).float()
-        return loss_sum / denom, predicted
+        loss, _ = _reduce_loss(loss_rows, targets_1d, num_items_t, ignore_index, reduction)
+        return loss, predicted
 
     return ChunkedLinearCrossEntropyFunction.apply(
         hidden,
@@ -1603,8 +998,6 @@ def chunked_linear_cross_entropy(
         compact_ignored,
         row_rebalancer,
         use_quack,
-        tuned,
-        fp8_bwd,
     )
 
 
@@ -1617,7 +1010,6 @@ def warm_chunked_linear_ce_kernels(
     softcap: float | None = 30.0,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     use_quack: bool | None = None,
-    tuned: bool = False,
 ) -> None:
     """Rank-local pre-compilation of Triton CE, compact/scatter, and optional ``quack`` GEMMs before collectives.
 
@@ -1653,8 +1045,6 @@ def warm_chunked_linear_ce_kernels(
             chunk_size=cs,
             compact_ignored=compact,
             use_quack=use_quack,
-            tuned=tuned,
-            fp8_bwd=False,
         )
         loss.backward()
         weight.grad = None
@@ -1674,7 +1064,6 @@ def warm_chunked_linear_ce_kernels(
                 chunk_size=16,
                 compact_ignored=compact,
                 use_quack=use_quack,
-                tuned=tuned,
             )
     del weight
     torch.cuda.empty_cache()

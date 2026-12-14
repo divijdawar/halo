@@ -258,17 +258,6 @@ def test_launch_refuses_a_table_its_lookup_cannot_cover(table_size):
         _launch_fused(updates, index, hparams, num_programs, None, None, table_size)
 
 
-def test_group_key_separates_what_one_launch_cannot_mix():
-    p = torch.zeros(4, dtype=torch.bfloat16)
-    assert _update(p, 1).group_key == _update(torch.zeros(9, dtype=torch.bfloat16), 2).group_key
-    assert _update(p, 1).group_key != _update(p, 1, grad=torch.zeros(4)).group_key
-    aligned = _update(torch.zeros(32, dtype=torch.bfloat16), 1)
-    assert all(aligned.divisible) and aligned.group_key != _update(p, 1).group_key
-    buffer = torch.zeros(64, dtype=torch.bfloat16)
-    shifted_grad = _update(torch.zeros(32, dtype=torch.bfloat16), 1, grad=buffer.narrow(0, 4, 32))
-    assert shifted_grad.group_key != aligned.group_key, "one role's alignment alone keys a launch apart"
-
-
 def test_divisibility_is_each_tensors_launch_specialization():
     bf16 = torch.zeros(4096, dtype=torch.bfloat16)
     fp32 = torch.zeros(4096)

@@ -20,8 +20,7 @@ from halo.kernels.chunked_global_attention import (
     _pack_do_and_row_dot_kernel,
     _pack_q_kernel,
     _rescale_o_kernel,
-    _scatter_cast_dq_kernel,
-    _scatter_o_kernel,
+    _scatter_tile_kernel,
     chunked_global_attention,
     warm_chunked_global_attention_kernels,
 )
@@ -282,10 +281,9 @@ def _triton_binary_counts() -> dict[str, int]:
         ("pack_q", _pack_q_kernel),
         ("fwd_softmax", _online_softmax_fwd_kernel),
         ("fwd_rescale_o", _rescale_o_kernel),
-        ("fwd_scatter_o", _scatter_o_kernel),
+        ("scatter_tile", _scatter_tile_kernel),
         ("fwd_finalize", _finalize_fwd_out_kernel),
         ("bwd_pack_do_dot", _pack_do_and_row_dot_kernel),
-        ("bwd_scatter_dq", _scatter_cast_dq_kernel),
         ("bwd_softmax", _chunked_softmax_bwd_kernel),
     )
     return {name: len(k.device_caches[dev][0]) for name, k in kernels}
@@ -299,10 +297,9 @@ def test_warmup_leaves_zero_mid_run_compiles():
         _pack_q_kernel,
         _online_softmax_fwd_kernel,
         _rescale_o_kernel,
-        _scatter_o_kernel,
+        _scatter_tile_kernel,
         _finalize_fwd_out_kernel,
         _pack_do_and_row_dot_kernel,
-        _scatter_cast_dq_kernel,
         _chunked_softmax_bwd_kernel,
     ):
         k.device_caches.clear()

@@ -248,7 +248,7 @@ def fused_kernel_mismatches(device: str, *, seed_shift: int = 0) -> list[str]:
             if n and all(update.divisible) != aligned:
                 mismatches.append(f"divisible[{i}] is {update.divisible}, placed {'' if aligned else 'un'}aligned")
             if n:
-                launches[update.group_key].append(update)
+                launches[(*((t.device, t.dtype) for t in update.tensors), update.divisible)].append(update)
             per_parameter_step(
                 *(role[i] for role in oracle), step_size, bc2_sqrt, EPS, 1.0 - LR * wd, *BETAS, seed, grad_scale
             )

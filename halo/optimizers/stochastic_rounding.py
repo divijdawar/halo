@@ -40,9 +40,19 @@ def require_param_names(param_groups: list[dict], optimizer: str) -> None:
         )
 
 
+def sr_step_mix(key: int, step: int) -> int:
+    """Per-step seed mix shared across parameters of one optimizer step, passed to :func:`sr_seed_from_mix`."""
+    return _splitmix64(key ^ step)
+
+
+def sr_seed_from_mix(step_mix: int, index: int) -> int:
+    """First stochastic-rounding seed for one parameter from ``step_mix`` (matches ``sr_seed_pair(...)[0]``)."""
+    return _splitmix64(step_mix ^ index) & _SR_SEED_MASK
+
+
 def sr_seed_pair(key: int, step: int, index: int) -> tuple[int, int]:
     """Nothing is drawn, so the zero-LR step that materializes state before a restore consumes no later noise."""
-    mixed = _splitmix64(_splitmix64(key ^ step) ^ index)
+    mixed = _splitmix64(sr_step_mix(key, step) ^ index)
     return mixed & _SR_SEED_MASK, (mixed >> 32) & _SR_SEED_MASK
 
 

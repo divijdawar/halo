@@ -96,8 +96,6 @@ def test_can_use_quack_dw_alignment_and_device_guards():
 
 
 def test_ce_launch_config_bounds():
-    if not clce._HAS_TRITON:
-        pytest.skip("triton not installed on this host")
     for vocab, expected_warps in ((12, 4), (128, 4), (1024, 8), (2048, 8), (4096, 8), (262144, 8)):
         block_v, num_warps = _ce_launch_config(vocab)
         assert 16 <= block_v <= _MAX_CE_BLOCK_V
@@ -162,7 +160,7 @@ def test_compacted_fwd_matches_uncompacted_on_cpu(ignore_pattern):
     ref_loss, ref_pred, ref_dx, ref_dw = _eager_reference(x, w, targets, softcap=30.0, dloss=dloss_val)
 
     with patch.object(clce, "inplace_softcap_cross_entropy", side_effect=_cpu_inplace_softcap_ce):
-        loss_rows, pred, dx, dw_fp32, last_d, last_x, _ = _run_compacted_and_balanced_fwd(
+        loss_rows, pred, dx, dw_fp32, last_d, last_x = _run_compacted_and_balanced_fwd(
             x.detach(),
             w.detach(),
             targets,
@@ -175,14 +173,13 @@ def test_compacted_fwd_matches_uncompacted_on_cpu(ignore_pattern):
             compact_ignored=True,
             row_rebalancer=None,
             use_quack=False,
-            tuned=False,
         )
 
     assert pred is not None and dx is not None
     dloss = torch.tensor(dloss_val, dtype=torch.float32)
     if last_d is not None:
         assert last_x is not None
-        dw = _dw_gemm_finalize(last_d, last_x, dw_fp32, dloss, w.dtype, use_quack=False, tuned=False)
+        dw = _dw_gemm_finalize(last_d, last_x, dw_fp32, dloss, w.dtype, use_quack=False)
     else:
         assert dw_fp32 is not None
         dw = dw_fp32
@@ -241,7 +238,7 @@ def test_chunked_fwd_and_deferred_dw_match_eager_on_cpu(n_rows, chunk_size, soft
     ref_loss, ref_pred, ref_dx, ref_dw = _eager_reference(x, w, targets, softcap=softcap, dloss=dloss_val)
 
     with patch.object(clce, "inplace_softcap_cross_entropy", side_effect=_cpu_inplace_softcap_ce):
-        loss_rows, pred, dx, dw_fp32, last_dlogits, last_x, _ = _chunked_linear_ce_fwd(
+        loss_rows, pred, dx, dw_fp32, last_dlogits, last_x = _chunked_linear_ce_fwd(
             x.detach(),
             w.detach(),
             targets,
@@ -252,7 +249,6 @@ def test_chunked_fwd_and_deferred_dw_match_eager_on_cpu(n_rows, chunk_size, soft
             need_dw=True,
             return_predicted_tokens=True,
             use_quack=False,
-            tuned=False,
         )
 
     if n_rows <= chunk_size:
@@ -263,7 +259,7 @@ def test_chunked_fwd_and_deferred_dw_match_eager_on_cpu(n_rows, chunk_size, soft
     assert last_dlogits is not None and last_x is not None and dx is not None and pred is not None
     dloss = torch.tensor(dloss_val, dtype=torch.float32)
     dx_scaled = dx * dloss
-    dw = _dw_gemm_finalize(last_dlogits, last_x, dw_fp32, dloss, w.dtype, use_quack=False, tuned=False)
+    dw = _dw_gemm_finalize(last_dlogits, last_x, dw_fp32, dloss, w.dtype, use_quack=False)
 
     torch.testing.assert_close(loss_rows.sum(), ref_loss, atol=1e-5, rtol=1e-5)
     assert torch.equal(pred, ref_pred)
@@ -278,7 +274,7 @@ def test_chunked_fwd_all_ignored_and_loss_only_modes():
     all_ignored = torch.full((12,), -100, dtype=torch.long)
 
     with patch.object(clce, "inplace_softcap_cross_entropy", side_effect=_cpu_inplace_softcap_ce):
-        loss_rows, pred, dx, dw_fp32, last_dlogits, last_x, _ = _chunked_linear_ce_fwd(
+        loss_rows, pred, dx, dw_fp32, last_dlogits, last_x = _chunked_linear_ce_fwd(
             x,
             w,
             all_ignored,
@@ -289,18 +285,17 @@ def test_chunked_fwd_all_ignored_and_loss_only_modes():
             need_dw=True,
             return_predicted_tokens=True,
             use_quack=False,
-            tuned=False,
         )
     assert loss_rows.sum().item() == 0.0
     assert (pred == -1).all()
     assert dx is not None and torch.equal(dx, torch.zeros_like(dx))
-    dw = _dw_gemm_finalize(last_dlogits, last_x, dw_fp32, torch.tensor(1.0), w.dtype, use_quack=False, tuned=False)
+    dw = _dw_gemm_finalize(last_dlogits, last_x, dw_fp32, torch.tensor(1.0), w.dtype, use_quack=False)
     assert torch.equal(dw, torch.zeros_like(dw))
 
     # Eval / loss-only mode must skip dx, dw, and last-chunk caches entirely.
     targets = torch.randint(0, 32, (12,))
     with patch.object(clce, "inplace_softcap_cross_entropy", side_effect=_cpu_inplace_softcap_ce):
-        loss_eval, pred_eval, dx_eval, dw_eval, last_d_eval, last_x_eval, _ = _chunked_linear_ce_fwd(
+        loss_eval, pred_eval, dx_eval, dw_eval, last_d_eval, last_x_eval = _chunked_linear_ce_fwd(
             x,
             w,
             targets,
@@ -311,7 +306,6 @@ def test_chunked_fwd_all_ignored_and_loss_only_modes():
             need_dw=False,
             return_predicted_tokens=False,
             use_quack=False,
-            tuned=False,
         )
     assert pred_eval is None and dx_eval is None and dw_eval is None and last_d_eval is None and last_x_eval is None
     assert loss_eval.sum().item() > 0.0
@@ -321,7 +315,7 @@ def test_quack_dw_dispatch_sequence_on_aligned_chunks():
     """Verify chunk 0 calls quack ``gemm(..., out=dw)``, middle chunks ``gemm_add_inplace``, and backward ``gemm_add``."""
     calls: list[tuple[str, tuple[int, ...], dict]] = []
 
-    def fake_gemm(a, b, *, out=None, out_dtype=None, alpha=None, tuned=True):
+    def fake_gemm(a, b, *, out=None, out_dtype=None, alpha=None):
         calls.append(("gemm", tuple(a.shape), {"has_out": out is not None, "out_dtype": out_dtype, "alpha": alpha}))
         res = torch.mm(a.float(), b.float())
         if alpha is not None:
@@ -331,7 +325,7 @@ def test_quack_dw_dispatch_sequence_on_aligned_chunks():
             return out
         return res.to(out_dtype or a.dtype)
 
-    def fake_gemm_add(a, b, c, *, alpha=None, beta=None, out_dtype=None, tuned=True):
+    def fake_gemm_add(a, b, c, *, alpha=None, beta=None, out_dtype=None):
         calls.append(("gemm_add", tuple(a.shape), {"alpha": alpha, "beta": beta, "out_dtype": out_dtype}))
         res = torch.mm(a.float(), b.float())
         if alpha is not None:
@@ -339,7 +333,7 @@ def test_quack_dw_dispatch_sequence_on_aligned_chunks():
         c_scaled = c.float() * beta if beta is not None else c.float()
         return (res + c_scaled).to(out_dtype or c.dtype)
 
-    def fake_gemm_add_inplace(a, b, c, *, alpha=None, beta=None, tuned=True):
+    def fake_gemm_add_inplace(a, b, c, *, alpha=None, beta=None):
         calls.append(("gemm_add_inplace", tuple(a.shape), {"alpha": alpha, "beta": beta}))
         res = torch.mm(a.float(), b.float())
         if alpha is not None:
@@ -359,7 +353,7 @@ def test_quack_dw_dispatch_sequence_on_aligned_chunks():
         patch.object(clce, "_quack_dw_ops", return_value=(fake_gemm, fake_gemm_add, fake_gemm_add_inplace)),
         patch.object(clce, "_can_use_quack_dw", return_value=True),
     ):
-        _, _, _, dw_fp32, last_d, last_x, _ = _chunked_linear_ce_fwd(
+        _, _, _, dw_fp32, last_d, last_x = _chunked_linear_ce_fwd(
             x,
             w,
             targets,
@@ -370,9 +364,8 @@ def test_quack_dw_dispatch_sequence_on_aligned_chunks():
             need_dw=True,
             return_predicted_tokens=False,
             use_quack=True,
-            tuned=True,
         )
-        dw = _dw_gemm_finalize(last_d, last_x, dw_fp32, dloss, w.dtype, use_quack=True, tuned=True)
+        dw = _dw_gemm_finalize(last_d, last_x, dw_fp32, dloss, w.dtype, use_quack=True)
 
     assert [name for name, _, _ in calls] == ["gemm", "gemm_add_inplace", "gemm_add"]
     assert calls[0][2]["has_out"] is True

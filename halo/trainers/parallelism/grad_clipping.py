@@ -160,24 +160,33 @@ class GradientClippingMixin:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
-        total_norm_sq = norm_sq["other"]
+        buckets = self._bucket_grad_shards(params)
+        total_norm_sq: torch.Tensor | None = (
+            local_grad_norm_sq(buckets["other"], device=device) if buckets["other"] else None
+        )
+
+        def _add_norm_sq(term: torch.Tensor) -> None:
+            nonlocal total_norm_sq
+            total_norm_sq = term if total_norm_sq is None else total_norm_sq + term
+
         if self._device_mesh is not None:
-            total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
-                norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
+            _add_norm_sq(
+                self._reduce_shard_norm_buckets(
+                    local_grad_norm_sq(buckets["tp1d"], device=device),
+                    local_grad_norm_sq(buckets["tp2d"], device=device),
+                    local_grad_norm_sq(buckets["dp"], device=device),
+                )
             )
         elif self._fsdp_wrapped:
+            fsdp_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
             group = GradientClippingMixin._resolve_fsdp_norm_group(self)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            dist.all_reduce(fsdp_sq, op=dist.ReduceOp.SUM, group=group)
+            _add_norm_sq(fsdp_sq)
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
         if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
+            expert_norm_sq = local_grad_norm_sq(buckets["expert"], device=device)
             deferred = getattr(self, "_deferred_expert_divisor_step", None)
             state = getattr(self, "state", None)
             if (
@@ -192,8 +201,10 @@ class GradientClippingMixin:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-            total_norm_sq = total_norm_sq + expert_norm_sq
+            _add_norm_sq(expert_norm_sq)
 
+        if total_norm_sq is None:
+            total_norm_sq = torch.zeros((), device=device, dtype=torch.float32)
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()

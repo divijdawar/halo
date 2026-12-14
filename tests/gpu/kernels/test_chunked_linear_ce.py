@@ -172,81 +172,6 @@ def _check_case(
     log(summary)
 
 
-def _check_fp8_exact_1hot_bwd(device: torch.device) -> None:
-    """Verify exact-1-hot absorbed-scale FP8 backward achieves >=0.9999 cosine on Gemma 4 init, peaked, and mixed rows."""
-    if torch.cuda.get_device_capability(device)[0] < 9:
-        log("  SKIP gemma4_fp8_exact_1hot_bwd (requires SM90+)")
-        return
-    n_rows, hidden, vocab = 2048, GEMMA4_H, GEMMA4_V
-    for label, row_scale in (
-        ("init", torch.full((n_rows, 1), 1.5, device=device)),
-        ("peaked", torch.full((n_rows, 1), 5.0, device=device)),
-        (
-            "mixed",
-            torch.cat(
-                [torch.full((n_rows // 2, 1), 0.5, device=device), torch.full((n_rows // 2, 1), 8.0, device=device)]
-            ),
-        ),
-    ):
-        gc.collect()
-        torch.cuda.empty_cache()
-        gen = torch.Generator(device=device).manual_seed(777)
-        x_base = (torch.randn((n_rows, hidden), generator=gen, device=device, dtype=torch.float32) * row_scale).to(
-            torch.bfloat16
-        )
-        w_base = torch.randn((vocab, hidden), generator=gen, device=device, dtype=torch.bfloat16) * (hidden**-0.5)
-        targets = torch.randint(0, vocab, (n_rows,), generator=gen, device=device, dtype=torch.long)
-        targets[:317] = -100
-        num_items = torch.tensor(2048, device=device, dtype=torch.long)
-
-        # Pure BF16 reference via fp8_bwd=False (identical BF16 fwd + FP32 CE).
-        x_ref = x_base.detach().clone().requires_grad_(True)
-        w_ref = w_base.detach().clone().requires_grad_(True)
-        ref_loss, ref_pred = chunked_linear_cross_entropy(
-            x_ref,
-            w_ref,
-            targets,
-            num_items_in_batch=num_items,
-            softcap=GEMMA4_SOFTCAP,
-            return_predicted_tokens=True,
-            chunk_size=16384,
-            compact_ignored=True,
-            fp8_bwd=False,
-        )
-        ref_loss.backward()
-
-        x_cand = x_base.detach().clone().requires_grad_(True)
-        w_cand = w_base.detach().clone().requires_grad_(True)
-        cand_loss, cand_pred = chunked_linear_cross_entropy(
-            x_cand,
-            w_cand,
-            targets,
-            num_items_in_batch=num_items,
-            softcap=GEMMA4_SOFTCAP,
-            return_predicted_tokens=True,
-            chunk_size=16384,
-            compact_ignored=True,
-            fp8_bwd=True,
-        )
-        cand_loss.backward()
-
-        assert ref_pred is not None and cand_pred is not None and torch.equal(cand_pred, ref_pred)
-        assert abs(cand_loss.item() - ref_loss.item()) < 1e-5
-        assert (
-            x_cand.grad is not None and x_ref.grad is not None and w_cand.grad is not None and w_ref.grad is not None
-        )
-        dx_cos = cos_sim(x_cand.grad, x_ref.grad, label=f"fp8_{label}.dx")
-        dx_ratio = x_cand.grad.float().norm().item() / max(x_ref.grad.float().norm().item(), 1e-12)
-        dw_cos = cos_sim(w_cand.grad, w_ref.grad, label=f"fp8_{label}.dw")
-        dw_ratio = w_cand.grad.float().norm().item() / max(w_ref.grad.float().norm().item(), 1e-12)
-        log(
-            f"  fp8_exact_1hot[{label}]: lossΔ={abs(cand_loss.item() - ref_loss.item()):.2e} | "
-            f"dx cos={dx_cos:.6f} ratio={dx_ratio:.5f} | dw cos={dw_cos:.6f} ratio={dw_ratio:.5f}"
-        )
-        assert dx_cos > 0.9999 and abs(dx_ratio - 1.0) < 1e-2
-        assert dw_cos > 0.9999 and abs(dw_ratio - 1.0) < 1e-2
-
-
 def _check_num_items_async_dw_overlap(device: torch.device) -> None:
     """Verify ``num_items_in_batch`` async ``dw_stream`` path for both unit and non-unit upstream ``dloss``."""
     for upstream in (1.0, 0.37):
@@ -470,7 +395,6 @@ def run(ctx) -> dict:
             lambda: _check_gemma4_production_shapes(device, use_quack=True),
         )
     record_check(checks, "gemma4_4k_single_chunk_memory", lambda: _check_single_chunk_memory_bound(device))
-    record_check(checks, "gemma4_fp8_exact_1hot_bwd", lambda: _check_fp8_exact_1hot_bwd(device))
     record_check(checks, "gemma4_num_items_async_dw", lambda: _check_num_items_async_dw_overlap(device))
     record_check(
         checks,

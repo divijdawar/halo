@@ -17,11 +17,19 @@ from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    sort_routing_by_expert,
+    sort_routing_for_sonic_moe,
+    warm_route_sort_kernels,
+    warm_sonic_route_sort_kernels,
+)
 from halo.kernels.sonic_moe import (
+    QUACK_TILE_M,
     is_sonic_moe_supported,
     sonic_moe_enabled,
     sonic_moe_ffn,
+    uses_quack_gather,
     warm_sonic_moe_kernels,
 )
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -175,7 +183,9 @@ class EPExpertComputeMixin:
             # packed tensor, run the recompute mid-forward and replay a dispatch the original pass has not made.
             with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
                 if grouped:
-                    if self._uses_sonic_moe(device, dtype):
+                    sonic_active = self._uses_sonic_moe(device, dtype)
+                    sonic_quack_pad = 0
+                    if sonic_active:
                         warm_sonic_moe_kernels(
                             self.experts_per_rank,
                             hidden,
@@ -187,9 +197,20 @@ class EPExpertComputeMixin:
                             gate_up_proj=self.gate_up_proj,
                             down_proj=self.down_proj,
                         )
+                        probe = torch.zeros((1, hidden), device=device, dtype=dtype)
+                        if uses_quack_gather(probe, self.gate_up_proj.to(dtype), self.down_proj.to(dtype)):
+                            sonic_quack_pad = QUACK_TILE_M
                     else:
                         self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
+                    if sonic_active:
+                        warm_sonic_route_sort_kernels(
+                            top_k,
+                            self.experts_per_rank,
+                            device,
+                            weight_dtype=dtype,
+                            idx_tail_pad=sonic_quack_pad,
+                        )
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -287,18 +308,29 @@ class EPExpertComputeMixin:
         so the FFN casts its weights to ``output_dtype``."""
         if self._uses_sonic_moe(tokens.device, output_dtype):
             counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-            sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts
+            recv_x = tokens.to(output_dtype)
+            gate_up = self.gate_up_proj.to(output_dtype)
+            down = self.down_proj.to(output_dtype)
+            use_quack = uses_quack_gather(recv_x, gate_up, down)
+            sorted_token_idx, sorted_weights, cu_seqlens, inv_map = sort_routing_for_sonic_moe(
+                experts,
+                weights,
+                self.experts_per_rank,
+                counts,
+                weight_dtype=output_dtype,
+                idx_tail_pad=QUACK_TILE_M if use_quack else 0,
             )
             return sonic_moe_ffn(
-                tokens.to(output_dtype),
-                self.gate_up_proj.to(output_dtype),
-                self.down_proj.to(output_dtype),
-                offs,
+                recv_x,
+                gate_up,
+                down,
+                cu_seqlens[1:],
                 sorted_token_idx,
                 sorted_weights,
                 inv_map,
                 self._fused_glu_mul,
+                cu_seqlens=cu_seqlens if use_quack else None,
+                padded_idx_i32=sorted_token_idx if use_quack else None,
             )
 
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (

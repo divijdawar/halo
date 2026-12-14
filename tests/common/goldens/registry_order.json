@@ -355,6 +355,7 @@
    "glu_mlp": [
     "Mistral4MLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "Mistral4ForCausalLM"
    ],
@@ -362,6 +363,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -379,6 +381,7 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "ZayaForCausalLM"
    ],
@@ -386,6 +389,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": true,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -401,6 +405,7 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "DeepseekV4ForCausalLM"
    ],
@@ -408,6 +413,7 @@
    "router_aux_loss_in_head": true,
    "rope": false,
    "flce_default": true,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -427,6 +433,7 @@
    "glu_mlp": [
     "Glm4MoeLiteMLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "Glm4MoeLiteForCausalLM"
    ],
@@ -434,6 +441,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": true,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -453,6 +461,7 @@
    "glu_mlp": [
     "LagunaMLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "LagunaForCausalLM"
    ],
@@ -460,6 +469,7 @@
    "router_aux_loss_in_head": true,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [
     "LagunaRMSNorm",
     "LagunaMLP",
@@ -485,11 +495,13 @@
     "Glm5NextTextRMSNormGated"
    ],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -507,6 +519,7 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "NemotronHForCausalLM"
    ],
@@ -514,6 +527,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": true,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -532,11 +546,13 @@
     "Qwen3_5RMSNormGated"
    ],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": []
@@ -557,11 +573,13 @@
    "glu_mlp": [
     "Qwen3_5MoeMLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -583,11 +601,13 @@
    "glu_mlp": [
     "Qwen3NextMLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -605,6 +625,7 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "Qwen4ExpForCausalLM"
    ],
@@ -612,6 +633,7 @@
    "router_aux_loss_in_head": true,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -629,11 +651,13 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -653,11 +677,13 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
@@ -680,6 +706,7 @@
    "glu_mlp": [
     "Gemma4TextMLP"
    ],
+   "glu_flag": "geglu",
    "causal_lm": [
     "Gemma4ForCausalLM",
     "Gemma4ForConditionalGeneration"
@@ -688,6 +715,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": true,
+   "fused_gemma4_modules": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -704,11 +732,13 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -727,11 +757,13 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -750,11 +782,13 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -773,11 +807,13 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -795,6 +831,7 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "Lfm2ForCausalLM"
    ],
@@ -802,6 +839,7 @@
    "router_aux_loss_in_head": false,
    "rope": true,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -819,6 +857,7 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "Lfm2MoeForCausalLM"
    ],
@@ -826,6 +865,7 @@
    "router_aux_loss_in_head": false,
    "rope": true,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -843,6 +883,7 @@
    "glu_mlp": [
     "Cohere2MLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "Cohere2ForCausalLM"
    ],
@@ -850,6 +891,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -869,6 +911,7 @@
    "glu_mlp": [
     "Cohere2MoeMLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [
     "Cohere2MoeForCausalLM"
    ],
@@ -876,6 +919,7 @@
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -894,11 +938,13 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -917,11 +963,13 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -942,11 +990,13 @@
    "glu_mlp": [
     "BailingMoeV2MLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [
     "BailingMoeV2RMSNorm",
     "BailingMoeV2MLP"
@@ -969,11 +1019,13 @@
    "glu_mlp": [
     "BailingMoeV3MLP"
    ],
+   "glu_flag": "swiglu",
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
    "flce_default": false,
+   "fused_gemma4_modules": false,
    "remote_classes": [
     "BailingMoeV3RMSNorm",
     "BailingMoeV3MLP"

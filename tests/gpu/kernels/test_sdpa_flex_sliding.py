@@ -403,19 +403,24 @@ def test_block_masks_live_and_die_with_their_mask():
     storage) gets its own; a mask's block masks and padded copies are freed with it, not held until the next
     forward."""
     first = _sliding_mask([200])[None, None]
-    a = sdpa_flex_sliding.row_block_masks(first)
-    assert sdpa_flex_sliding.row_block_masks(first) is a
-    a_alive = weakref.ref(a[0])
+    a = sdpa_flex_sliding.packed_block_mask(first)
+    assert sdpa_flex_sliding.packed_block_mask(first) is a
+    a_alive = weakref.ref(a)
     del first, a
     assert a_alive() is None, "the block masks outlived their mask"
     # Split at the 128-token tile boundary, so the second tile's key blocks differ from the first mask's.
     second = _sliding_mask([128, 72])[None, None]
-    b = sdpa_flex_sliding.row_block_masks(second)
-    expected = sdpa_flex_sliding.interval_block_mask(*sdpa_flex_sliding.key_intervals(second[0, 0]), 200)
-    stale = sdpa_flex_sliding.interval_block_mask(*sdpa_flex_sliding.key_intervals(_sliding_mask([200])), 200)
+    b = sdpa_flex_sliding.packed_block_mask(second)
+
+    def _packed(mask_2d):
+        first_i, last_i = sdpa_flex_sliding.key_intervals(mask_2d)
+        return sdpa_flex_sliding.packed_interval_block_mask(first_i[None], last_i[None], 200)
+
+    expected = _packed(second[0, 0])
+    stale = _packed(_sliding_mask([200]))
     assert not torch.equal(stale.kv_num_blocks, expected.kv_num_blocks)  # Premise: a stale mask would show.
-    assert torch.equal(b[0].kv_num_blocks, expected.kv_num_blocks)
-    assert torch.equal(b[0].full_kv_num_blocks, expected.full_kv_num_blocks)
+    assert torch.equal(b.kv_num_blocks, expected.kv_num_blocks)
+    assert torch.equal(b.full_kv_num_blocks, expected.full_kv_num_blocks)
 
 
 def test_building_block_masks_holds_no_copy_of_the_mask():
@@ -426,7 +431,7 @@ def test_building_block_masks_holds_no_copy_of_the_mask():
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
-    assert sdpa_flex_sliding.row_block_masks(dense) is not None
+    assert sdpa_flex_sliding.packed_block_mask(dense) is not None
     torch.cuda.synchronize()
     added = torch.cuda.max_memory_allocated() - base
     assert added < 0.25 * seq * seq, f"building block masks took {added / 2**20:.0f} MiB"
@@ -760,7 +765,7 @@ def test_sliding_within_window_uses_flex_without_recompiling():
     shape = {"device": "cuda", "dtype": torch.bfloat16, "generator": generator}
     group = heads // kv_heads
 
-    def _check_case(rows: list[list[int]], *, expect_fa4: bool):
+    def _check_case(rows: list[list[int]], *, expected_backend: str):
         batch = len(rows)
         q = torch.randn(batch, heads, seq, dim, **shape).requires_grad_()
         k = torch.randn(batch, kv_heads, seq, dim, **shape).requires_grad_()
@@ -783,10 +788,12 @@ def test_sliding_within_window_uses_flex_without_recompiling():
             )
             out.backward(grad)
 
-        if expect_fa4:
+        if expected_backend == "fa4":
             assert len(fa4_calls) == 1 and len(flex_calls) == 0, (fa4_calls, flex_calls)
+        elif expected_backend == "flex":
+            assert len(fa4_calls) == 0 and len(flex_calls) == 1, (fa4_calls, flex_calls)
         else:
-            assert len(fa4_calls) == 0 and len(flex_calls) == batch, (fa4_calls, flex_calls)
+            assert len(fa4_calls) == 0 and len(flex_calls) == 0, (fa4_calls, flex_calls)
 
         q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
         scores = q64 @ k64.repeat_interleave(group, 1).transpose(-1, -2)
@@ -813,11 +820,14 @@ def test_sliding_within_window_uses_flex_without_recompiling():
             assert got_err <= 1.5 * sdpa_err + 1e-4, f"{rows} {label}: {got_err:.2e} vs sdpa {sdpa_err:.2e}"
 
     has_fa4 = sdpa_flex_sliding.is_blackwell_gpu() and sdpa_flex_sliding._fa4_dense_kernel() is not None
-    _check_case([[seq]], expect_fa4=has_fa4)
-    _check_case([[seq], [seq]], expect_fa4=has_fa4)
-    _check_case([[seq], [600, 424]], expect_fa4=False)
-    with patch.dict(os.environ, {"HALO_FLEX_SLIDING_FA4": "0"}):
-        _check_case([[seq]], expect_fa4=False)
+    # Default: pure-causal within-window rows keep SDPA; packed/mixed within-window rows take FlexAttention.
+    _check_case([[seq]], expected_backend="sdpa")
+    _check_case([[seq], [seq]], expected_backend="sdpa")
+    _check_case([[seq], [600, 424]], expected_backend="flex")
+    if has_fa4:
+        with patch.dict(os.environ, {"HALO_FLEX_SLIDING_FA4": "1"}):
+            _check_case([[seq]], expected_backend="fa4")
+            _check_case([[seq], [seq]], expected_backend="fa4")
 
     # Bitwise document isolation on packed seq == window == 1024 ([600, 424]).
     q = torch.randn(1, heads, seq, dim, **shape)

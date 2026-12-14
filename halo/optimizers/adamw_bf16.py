@@ -16,13 +16,13 @@ from torch import Tensor
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
-    _SR_SEED_MASK,
     SR_BLOCK_SIZE,
-    _splitmix64,
     require_param_names,
     sr_param_index,
     sr_round_to_bf16,
+    sr_seed_from_mix,
     sr_seed_pair,
+    sr_step_mix,
     stochastic_round_to_bf16,
 )
 from halo.runtime.dtensor import to_local
@@ -203,11 +203,6 @@ class _FusedUpdate(NamedTuple):
     hparams: tuple[float, float, float, float, float, float, float, float]  # _ROW_BETA1 .. _ROW_ONE_MINUS_BETA2
     seed: int
     divisible: tuple[bool, bool, bool, bool, bool]  # _divisibility(tensors)
-
-    @property
-    def group_key(self) -> tuple:
-        """A launch specializes on each role's dtype and device and on the divisibility flags."""
-        return (*((tensor.device, tensor.dtype) for tensor in self.tensors), self.divisible)
 
 
 def _step_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float]:
@@ -475,40 +470,8 @@ class _LaunchSlotBuffers:
         grad_size = updates[0].tensors[1].element_size()
 
         if static_sig != entry.last_static_sig:
-            bases = [tensor.data_ptr() for tensor in updates[0].tensors]
-            sizes = [tensor.element_size() for tensor in updates[0].tensors]
-            first_programs: list[int] = []
-            numels: list[int] = []
-            seeds: list[int] = []
-            p_offs: list[int] = []
-            g_offs: list[int] = []
-            ea_offs: list[int] = []
-            easq_offs: list[int] = []
-            num_programs = 0
-            for update, meta in zip(updates, metas, strict=True):
-                el = meta.numel
-                first_programs.append(num_programs)
-                numels.append(el)
-                seeds.append(update.seed)
-                for col, tensor, base, size in zip(
-                    (p_offs, g_offs, ea_offs, easq_offs), update.tensors, bases, sizes, strict=True
-                ):
-                    byte_offset = tensor.data_ptr() - base
-                    if tensor.numel() != el or not tensor.is_contiguous() or byte_offset % size:
-                        raise ValueError(
-                            f"AdamWBF16 steps contiguous, element-aligned local shards: got a {tuple(tensor.shape)} "
-                            f"tensor with strides {tensor.stride()} at byte offset {byte_offset} beside a "
-                            f"{el}-element parameter"
-                        )
-                    col.append(byte_offset // size)
-                num_programs += meta.num_programs
-            index_host[_ROW_FIRST_PROGRAM.value] = torch.tensor(first_programs, dtype=torch.int64)
-            index_host[_ROW_NUMEL.value] = torch.tensor(numels, dtype=torch.int64)
-            index_host[_ROW_SEED.value] = torch.tensor(seeds, dtype=torch.int64)
-            index_host[_ROW_P.value] = torch.tensor(p_offs, dtype=torch.int64)
-            index_host[_ROW_GRAD.value] = torch.tensor(g_offs, dtype=torch.int64)
-            index_host[_ROW_EA.value] = torch.tensor(ea_offs, dtype=torch.int64)
-            index_host[_ROW_EASQ.value] = torch.tensor(easq_offs, dtype=torch.int64)
+            full_index, _, num_programs = _launch_tables(updates)
+            index_host.copy_(full_index)
             entry.last_static_sig = static_sig
             entry.last_num_programs = num_programs
         else:
@@ -550,16 +513,6 @@ class _LaunchSlotBuffers:
         if entry is not None and entry.done_event is not None:
             entry.done_event.record()
             entry.in_flight = True
-
-
-def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
-    device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
@@ -649,9 +602,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     ) -> None:
         device = updates[0].tensors[0].device
         table_size = _tensors_per_launch(device)
-        if device.type != "cuda":
-            _fused_adam_bf16_step(updates, grad_scale, skip)
-            return
         slot_key = (device, slot_idx)
         buf = self._launch_slot_buffers.get(slot_key)
         if buf is None or buf.capacity < table_size:
@@ -747,9 +697,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     grad_local = to_local(p.grad)
                     step_mix = step_mix_cache.get(step)
                     if step_mix is None:
-                        step_mix = _splitmix64(_SR_KEY ^ step)
+                        step_mix = sr_step_mix(_SR_KEY, step)
                         step_mix_cache[step] = step_mix
-                    seed = _splitmix64(step_mix ^ meta.param_index) & _SR_SEED_MASK
+                    seed = sr_seed_from_mix(step_mix, meta.param_index)
                     hparams = group_hparams_cache.get(step)
                     if hparams is None:
                         hparams = (*_step_hparams(group, step), one_minus_beta1, one_minus_beta2)

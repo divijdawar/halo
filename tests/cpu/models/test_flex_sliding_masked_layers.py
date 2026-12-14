@@ -71,7 +71,7 @@ FLEX_FAMILIES = {
 # The families whose forward reaches the attention interface (DeepSeek-V4 runs eager). Muse Spark's fp32 gradients land
 # 1.2e-4 apart on this tiny model, round-off its post-expert norm amplifies: test_muse_spark_support.py compares at fp64.
 FORWARD_FAMILIES = sorted(FLEX_FAMILIES - {"deepseek_v4", "muse_spark"})
-TILE = sdpa_flex_sliding._TILE
+TILE = sdpa_flex_sliding.FLEX_TILE
 
 
 def _resolve(config, attn_implementation: str = "sdpa", *, cuda: bool = True) -> str:
@@ -188,7 +188,7 @@ def _runtime_calls(model, lengths: list[int]) -> tuple[set[tuple[int, int, int, 
         if getattr(module, "is_causal", False) and query.shape[-1] <= sdpa_flex_sliding.FLASH_MAX_HEAD_DIM:
             made = (query.shape[1], key.shape[1], query.shape[-1], value.shape[-1], kwargs.get("scaling"))
             seen.add(made)
-            if not sdpa_flex_sliding._flex_serves(module, query, key, value, _full_mask(query, key), None, made[-1]):
+            if not sdpa_flex_sliding._flex_serves(module, query, key, value, _full_mask(query, key), made[-1]):
                 refused.append((type(module).__name__, made))
         return sdpa(module, query, key, value, attention_mask, **kwargs)
 
@@ -233,7 +233,7 @@ def _dense_blocks(counts: torch.Tensor, indices: torch.Tensor, kv_blocks: int) -
 def test_a_packed_full_mask_reduces_to_exactly_its_tiles(lengths, pad):
     mask = _documents(lengths, pad)
     seq = mask.shape[0]
-    (block_mask,) = sdpa_flex_sliding.row_block_masks(mask[None, None].clone())
+    block_mask = sdpa_flex_sliding.packed_block_mask(mask[None, None].clone())
     padded = torch.nn.functional.pad(mask, (0, -seq % TILE, 0, -seq % TILE))
     tiles = padded.view(padded.shape[0] // TILE, TILE, -1, TILE)
     kv_blocks = tiles.shape[2]
@@ -247,7 +247,7 @@ def test_a_packed_full_mask_reduces_to_exactly_its_tiles(lengths, pad):
 def _flex_serves(query, key, mask, window, *, value=None, scaling=0.125, module=None) -> bool:
     value = key if value is None else value
     module = module or causal_attention(scaling=0.125, sliding_window=window)
-    return sdpa_flex_sliding._flex_serves(module, query, key, value, mask, window, scaling)
+    return sdpa_flex_sliding._flex_serves(module, query, key, value, mask, scaling)
 
 
 def test_flex_serves_masked_rows_past_a_tile_on_narrow_heads():
@@ -311,7 +311,7 @@ def test_full_layer_flex_matches_per_document_attention():
     v = torch.randn(1, kv_heads, seq, dim, dtype=torch.float64, generator=generator)
     with torch.no_grad(), patch.object(sdpa_flex_sliding, "_compiled_flex", flex_attention):
         out = sdpa_flex_sliding._block_sparse_attention(
-            q, k, v, sdpa_flex_sliding.row_block_masks(mask[None, None]), 0.2
+            q, k, v, sdpa_flex_sliding.packed_block_mask(mask[None, None]), 0.2
         )
     expected, start = [], 0
     for n in lengths:
@@ -394,7 +394,8 @@ def test_the_flex_model_matches_the_sdpa_model(family, batch, lengths):
     ):
         loss, grads = _loss_and_grads(candidate, inputs)
     ref_loss, ref_grads = _loss_and_grads(reference, inputs)
-    assert len(calls) == text_config.num_hidden_layers * inputs["input_ids"].shape[0]
+    # Batch-packed BlockMask runs all rows of a batch through one _compiled_flex call per layer.
+    assert len(calls) == text_config.num_hidden_layers
     torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-6)
     assert grads.keys() == ref_grads.keys()
     for name, grad in ref_grads.items():
@@ -511,7 +512,7 @@ def test_batched_key_intervals_and_single_batch_flex_path():
     holed = row_b.clone()
     holed[200, 100] = False
     assert sdpa_flex_sliding.row_key_intervals(_batch(row_a, holed)) is None
-    assert sdpa_flex_sliding.row_block_masks(_batch(row_a, holed)) is None
+    assert sdpa_flex_sliding.packed_block_mask(_batch(row_a, holed)) is None
 
     q = torch.randn(1, 4, 256, 32)
     k = torch.randn(1, 2, 256, 32)
@@ -522,14 +523,14 @@ def test_batched_key_intervals_and_single_batch_flex_path():
         patch.object(sdpa_flex_sliding, "_compiled_flex", lambda x, *_a, **_k: x),
         patch.object(torch, "cat", lambda *a, **k: cat_calls.append(1) or real_cat(*a, **k)),
     ):
-        out = sdpa_flex_sliding._block_sparse_attention(q, k, k, [None], scaling=1.0)
+        out = sdpa_flex_sliding._block_sparse_attention(q, k, k, None, scaling=1.0)
     assert cat_calls == [], "batch=1 must not issue a redundant torch.cat copy"
     assert out.shape == (1, 256, 4, 32)
     assert out.is_contiguous()
 
 
-def test_pure_causal_detection_shared_block_masks_and_fa4_gate(monkeypatch):
-    """Mask analysis detects pure-causal masks, shares one ``BlockMask`` across identical batch rows, and gates the
+def test_pure_causal_detection_packed_block_mask_and_fa4_gate(monkeypatch):
+    """Mask analysis detects pure-causal masks, packs identical batch rows into one ``BlockMask``, and gates the
     SM100 FA4 dense causal fast path on window, head dim, dtype, determinism, and ``HALO_FLEX_SLIDING_FA4``."""
     seq = 256
     causal = _documents([seq])
@@ -538,26 +539,28 @@ def test_pure_causal_detection_shared_block_masks_and_fa4_gate(monkeypatch):
 
     same_causal = _batch(causal, causal)
     assert sdpa_flex_sliding.is_pure_causal_mask(same_causal)
-    shared = sdpa_flex_sliding.row_block_masks(same_causal)
-    assert shared is not None and len(shared) == 2 and shared[0] is shared[1]
+    shared = sdpa_flex_sliding.packed_block_mask(same_causal)
+    assert shared is not None and shared.seq_lengths == (2 * seq, 2 * seq)
 
     mixed = _batch(causal, packed)
     assert not sdpa_flex_sliding.is_pure_causal_mask(mixed)
-    distinct = sdpa_flex_sliding.row_block_masks(mixed)
-    assert distinct is not None and len(distinct) == 2 and distinct[0] is not distinct[1]
+    distinct = sdpa_flex_sliding.packed_block_mask(mixed)
+    assert distinct is not None and distinct.seq_lengths == (2 * seq, 2 * seq)
 
     assert not sdpa_flex_sliding.is_pure_causal_mask(_batch(padded))
 
     q = torch.zeros(2, 16, seq, 256, dtype=torch.bfloat16)
     k = torch.zeros(2, 8, seq, 256, dtype=torch.bfloat16)
     monkeypatch.setattr(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True)
-    monkeypatch.setattr(sdpa_flex_sliding, "_fa4_dense_kernel", lambda: (lambda *a, **kw: a[0]))
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa4_dense_kernel", lambda: lambda *a, **kw: a[0])
     monkeypatch.delenv("HALO_FLEX_SLIDING_FA4", raising=False)
     monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC", raising=False)
 
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)  # opt-in default off
+    monkeypatch.setenv("HALO_FLEX_SLIDING_FA4", "1")
     assert sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)
     assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 200)  # seq > window
-    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 128)  # window <= _TILE
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 128)  # window <= FLEX_TILE
     assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, None, 1024)
     assert not sdpa_flex_sliding._fa4_causal_serves(q.float(), k.float(), k.float(), same_causal, 1024)
     assert not sdpa_flex_sliding._fa4_causal_serves(
@@ -569,8 +572,11 @@ def test_pure_causal_detection_shared_block_masks_and_fa4_gate(monkeypatch):
     )
     monkeypatch.setenv("HALO_FLEX_SLIDING_FA4", "0")
     assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)
-    monkeypatch.delenv("HALO_FLEX_SLIDING_FA4")
+    monkeypatch.setenv("HALO_FLEX_SLIDING_FA4", "1")
     monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
+    assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)
+    monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC")
+    monkeypatch.setattr(sdpa_flex_sliding, "_fa4_warmup_failed", True)
     assert not sdpa_flex_sliding._fa4_causal_serves(q, k, k, same_causal, 1024)
 
 

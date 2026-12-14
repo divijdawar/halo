@@ -56,6 +56,8 @@ class LigerFamilySpec:
     rope: bool = False
     # True mirrors Liger's own loss default (FLCE on, CE off), for a vocab whose logits plane binds memory.
     flce_default: bool = False
+    # True installs Halo's fused Gemma 4 attention and decoder-layer forwards alongside the RMSNorm swap.
+    fused_gemma4_modules: bool = False
     # The class names that identify a `trust_remote_code` modeling module once transformers loads it,
     # every class a role names included. Empty for a family that only loads from transformers.
     remote_classes: tuple[str, ...] = ()
@@ -85,6 +87,8 @@ class LigerFamilySpec:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
+        if self.fused_gemma4_modules and not self.rms_norm:
+            raise ValueError(f"LigerFamilySpec for {self.model_types} declares fused_gemma4_modules without rms_norm")
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_casting_mode="
@@ -279,6 +283,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         glu_flag="geglu",
         causal_lm=("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"),
         flce_default=True,
+        fused_gemma4_modules=True,
     ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
     # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,

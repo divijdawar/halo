@@ -39,7 +39,7 @@ _QUACK_TMA_ALIGN = 8
 # Per-role SM100 2-CTA Quack tile/schedule configs with hardware TMA gather4 (no cp.async DSMEM hazard).
 # Small-M gather roles (fwd_w1, bwd_dh) halve tile_m to 128 when per-expert rows <= 256 to double CTA parallelism;
 # fwd_w1 switches to max_swizzle_size=1 past 1024 rows/expert to avoid L2 gather thrashing.
-_QUACK_TILE_M = 256
+QUACK_TILE_M = 256
 _QUACK_TILE_N = 256
 _QUACK_SMALL_TILE_M = 128
 _QUACK_CLUSTER_M = 2
@@ -71,7 +71,7 @@ def _quack_gemm_ops() -> tuple[object, object] | None:
         return None
 
 
-def _uses_quack_gather(recv_x: torch.Tensor, gate_up_proj: torch.Tensor, down_proj: torch.Tensor) -> bool:
+def uses_quack_gather(recv_x: torch.Tensor, gate_up_proj: torch.Tensor, down_proj: torch.Tensor) -> bool:
     """Whether to route SonicMoE's grouped GEMMs through Quack's SM100 CuTe-DSL ``gather_A`` / ``varlen_k`` kernels,
     eliminating the ``x_sorted`` and ``dy_gathered`` HBM copies in forward and backward."""
     if not recv_x.is_cuda or recv_x.dtype not in _SUPPORTED_DTYPES:
@@ -91,10 +91,10 @@ def _build_cu_seqlens(offs_i32: torch.Tensor) -> torch.Tensor:
 
 
 def _build_padded_a_idx(sorted_token_idx: torch.Tensor) -> torch.Tensor:
-    """Cast routing indices to int32 with ``_QUACK_TILE_M`` trailing mapped zeros in the backing buffer so
+    """Cast routing indices to int32 with ``QUACK_TILE_M`` trailing mapped zeros in the backing buffer so
     ``a_prefetch_warp`` loads near the end of an ``expandable_segments`` page never touch unmapped virtual memory."""
     n_sorted = sorted_token_idx.shape[0]
-    buf = torch.empty((n_sorted + _QUACK_TILE_M,), device=sorted_token_idx.device, dtype=torch.int32)
+    buf = torch.empty((n_sorted + QUACK_TILE_M,), device=sorted_token_idx.device, dtype=torch.int32)
     buf[:n_sorted].copy_(sorted_token_idx)
     buf[n_sorted:].zero_()
     return buf[:n_sorted]
@@ -122,21 +122,10 @@ def _quack_plan_config(
             tier_id = 2
         else:
             tier_id = 0
-    tile_m = _QUACK_SMALL_TILE_M if tier_id == 1 else _QUACK_TILE_M
+    tile_m = _QUACK_SMALL_TILE_M if tier_id == 1 else QUACK_TILE_M
     swizzle = _QUACK_LARGE_GATHER_SWIZZLE if tier_id == 2 else _QUACK_MAX_SWIZZLE
     dynamic_persistent = role not in _QUACK_STATIC_SCHED_ROLES
     return tier_id, tile_m, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N, swizzle, dynamic_persistent
-
-
-def _alloc_ragged_rows(n_rows: int, cols: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    """Allocate a ``(n_rows, cols)`` buffer with ``_QUACK_TILE_M`` trailing mapped zero rows in its backing storage
-    so SM100 Quack ragged TMA loads (``varlen_m`` / ``varlen_k``) near an ``expandable_segments`` page boundary
-    never touch unmapped virtual memory."""
-    if device.type != "cuda" or n_rows == 0:
-        return torch.empty((n_rows, cols), device=device, dtype=dtype)
-    buf = torch.empty((n_rows + _QUACK_TILE_M, cols), device=device, dtype=dtype)
-    buf[n_rows:].zero_()
-    return buf[:n_rows]
 
 
 def _quack_run_role(
@@ -271,7 +260,7 @@ def _glu_bwd_tile(
 # size and every requires_grad combination (full fine-tune, frozen experts, attention-only LoRA) without mid-step
 # recompiles. ``SINGLE_TILE`` eliminates the column loop and dot accumulator for ``width <= _BLOCK_I_MAX`` while
 # ``width`` stays specialized for 128-bit vector loads/stores.
-@triton.jit(do_not_specialize=["n_rows", "compute_grad_w", "compute_h_weighted", "compute_dz"])
+@triton.jit(do_not_specialize=["n_rows", "pad_rows", "compute_grad_w", "compute_h_weighted", "compute_dz"])
 def _sonic_glu_bwd_grad_w_kernel(
     z_ptr,
     dh_ptr,
@@ -280,6 +269,7 @@ def _sonic_glu_bwd_grad_w_kernel(
     hw_ptr,
     grad_w_ptr,
     n_rows,
+    pad_rows,
     width,
     alpha,
     limit,
@@ -293,9 +283,34 @@ def _sonic_glu_bwd_grad_w_kernel(
     BLOCK_I: tl.constexpr,
 ):
     """Fused backward epilogue per sorted row: recomputes ``h = GLU(z)``, accumulates ``grad_w = <dh_unweighted, h>``
-    in fp32, writes ``h_weighted = h * w`` for ``dW2`` and ``dz = dGLU(dh_unweighted * w, z)``."""
+    in fp32, writes ``h_weighted = h * w`` for ``dW2`` and ``dz = dGLU(dh_unweighted * w, z)``. Rows in
+    ``[n_rows, n_rows + pad_rows)`` zero the trailing ragged TMA guard rows in the same launch."""
     row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
+        if row < tl.zeros((), dtype=tl.int64) + n_rows + pad_rows:
+            row_z = row * (2 * width)
+            row_h = row * width
+            if SINGLE_TILE:
+                cols = tl.arange(0, BLOCK_I)
+                mask = cols < width
+                if compute_dz:
+                    z_zero = tl.zeros((BLOCK_I,), dtype=dz_ptr.dtype.element_ty)
+                    tl.store(dz_ptr + row_z + cols, z_zero, mask=mask)
+                    tl.store(dz_ptr + row_z + width + cols, z_zero, mask=mask)
+                if compute_h_weighted:
+                    h_zero = tl.zeros((BLOCK_I,), dtype=hw_ptr.dtype.element_ty)
+                    tl.store(hw_ptr + row_h + cols, h_zero, mask=mask)
+            else:
+                z_zero = tl.zeros((BLOCK_I,), dtype=dz_ptr.dtype.element_ty)
+                h_zero = tl.zeros((BLOCK_I,), dtype=hw_ptr.dtype.element_ty)
+                for start in range(0, width, BLOCK_I):
+                    cols = start + tl.arange(0, BLOCK_I)
+                    mask = cols < width
+                    if compute_dz:
+                        tl.store(dz_ptr + row_z + cols, z_zero, mask=mask)
+                        tl.store(dz_ptr + row_z + width + cols, z_zero, mask=mask)
+                    if compute_h_weighted:
+                        tl.store(hw_ptr + row_h + cols, h_zero, mask=mask)
         return
     weight = tl.load(weights_ptr + row).to(tl.float32)
     row_z = row * (2 * width)
@@ -429,18 +444,16 @@ def _sonic_glu_bwd_grad_w_eager(
 
 
 def _sonic_glu_fwd(z: torch.Tensor, combine: GluCombine, *, pad_ragged: bool = False) -> torch.Tensor:
-    """GLU forward via ``fused_glu``'s kernel, optionally into a ragged-padded buffer for Quack TMA loads."""
+    """GLU forward via ``fused_glu``'s kernel, optionally into a ragged-padded buffer zeroed in the same launch."""
     if not z.is_cuda:
         return combine.packed(z).contiguous()
     z = z.contiguous()
     n_rows, two_width = z.shape
     width = two_width // 2
-    h = (
-        _alloc_ragged_rows(n_rows, width, device=z.device, dtype=z.dtype)
-        if pad_ragged
-        else torch.empty((n_rows, width), device=z.device, dtype=z.dtype)
-    )
-    glu_forward_packed_into(z, combine, h)
+    pad_rows = QUACK_TILE_M if (pad_ragged and n_rows > 0) else 0
+    buf = torch.empty((n_rows + pad_rows, width), device=z.device, dtype=z.dtype)
+    h = buf[:n_rows]
+    glu_forward_packed_into(z, combine, h, pad_rows=pad_rows)
     return h
 
 
@@ -472,18 +485,14 @@ def _sonic_glu_bwd_grad_w(
 
     n_rows, two_width = z.shape
     width = two_width // 2
-    alloc = (
-        _alloc_ragged_rows
-        if pad_ragged
-        else lambda r, c, device, dtype: torch.empty((r, c), device=device, dtype=dtype)
-    )
+    pad_rows = QUACK_TILE_M if (pad_ragged and n_rows > 0) else 0
     dz = (
-        alloc(n_rows, two_width, device=z.device, dtype=z.dtype)
+        torch.empty((n_rows + pad_rows, two_width), device=z.device, dtype=z.dtype)[:n_rows]
         if compute_dz
         else torch.empty(0, device=z.device, dtype=z.dtype)
     )
     h_weighted = (
-        alloc(n_rows, width, device=z.device, dtype=z.dtype)
+        torch.empty((n_rows + pad_rows, width), device=z.device, dtype=z.dtype)[:n_rows]
         if compute_h_weighted
         else torch.empty(0, device=z.device, dtype=z.dtype)
     )
@@ -494,7 +503,7 @@ def _sonic_glu_bwd_grad_w(
     )
 
     if n_rows > 0:
-        _sonic_glu_bwd_grad_w_kernel[(n_rows,)](
+        _sonic_glu_bwd_grad_w_kernel[(n_rows + pad_rows,)](
             z,
             dh_unweighted,
             weights,
@@ -502,6 +511,7 @@ def _sonic_glu_bwd_grad_w(
             h_weighted,
             grad_w,
             n_rows,
+            pad_rows,
             width,
             combine.alpha,
             combine.limit,
@@ -601,12 +611,14 @@ class _SonicMoEFunction(torch.autograd.Function):
         sorted_weights: torch.Tensor,
         inv_map: torch.Tensor,
         combine: GluCombine,
+        cu_seqlens_in: torch.Tensor | None = None,
+        padded_idx_i32_in: torch.Tensor | None = None,
     ) -> torch.Tensor:
         offs_i32 = offs.to(torch.int32)
         n_sorted = sorted_token_idx.shape[0]
         ctx.combine = combine
         ctx.n_sorted = n_sorted
-        use_quack = n_sorted > 0 and _uses_quack_gather(recv_x, gate_up_proj, down_proj)
+        use_quack = n_sorted > 0 and uses_quack_gather(recv_x, gate_up_proj, down_proj)
         ctx.use_quack = use_quack
 
         if n_sorted == 0:
@@ -619,8 +631,14 @@ class _SonicMoEFunction(torch.autograd.Function):
             recv_x = recv_x.contiguous()
             gate_up_proj = gate_up_proj.contiguous()
             down_proj = down_proj.contiguous()
-        cu_seqlens = _build_cu_seqlens(offs_i32) if use_quack else None
-        idx_i32 = _build_padded_a_idx(sorted_token_idx) if use_quack else None
+        cu_seqlens = (
+            (cu_seqlens_in if cu_seqlens_in is not None else _build_cu_seqlens(offs_i32)) if use_quack else None
+        )
+        idx_i32 = (
+            (padded_idx_i32_in if padded_idx_i32_in is not None else _build_padded_a_idx(sorted_token_idx))
+            if use_quack
+            else None
+        )
         mm = functools.partial(_backend_mm, use_quack, offs=offs_i32, cu_seqlens=cu_seqlens)
 
         z = mm("fwd_w1", recv_x, gate_up_proj, transpose_b=False, idx_long=sorted_token_idx, idx_i32=idx_i32)
@@ -664,10 +682,10 @@ class _SonicMoEFunction(torch.autograd.Function):
             dw1 = torch.zeros_like(gate_up_proj) if needs_w1 else None
             dw2 = torch.zeros_like(down_proj) if needs_w2 else None
             dw = torch.zeros_like(sorted_weights) if needs_w else None
-            return dx, dw1, dw2, None, None, dw, None, None
+            return dx, dw1, dw2, None, None, dw, None, None, None, None
 
         if not (needs_x or needs_w1 or needs_w2 or needs_w):
-            return None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None, None
 
         combine = ctx.combine
         use_quack = ctx.use_quack
@@ -719,7 +737,7 @@ class _SonicMoEFunction(torch.autograd.Function):
             dx = gather_reduce_rows(dx_sorted, inv_map).to(recv_x.dtype)
             del dx_sorted
 
-        return dx, dw1, dw2, None, None, dw, None, None
+        return dx, dw1, dw2, None, None, dw, None, None, None, None
 
 
 def sonic_moe_enabled() -> bool:
@@ -747,13 +765,19 @@ def sonic_moe_ffn(
     sorted_weights: torch.Tensor,
     inv_map: torch.Tensor,
     combine: GluCombine,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    padded_idx_i32: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run the SonicMoE expert FFN over expert-sorted routing metadata from ``sort_routing_by_expert``."""
+    """Run the SonicMoE expert FFN over expert-sorted routing metadata from ``sort_routing_by_expert`` or
+    ``sort_routing_for_sonic_moe``."""
     if not isinstance(combine, GluCombine) or combine.activation not in _SUPPORTED_ACTIVATION_IDS:
         raise ValueError(f"sonic_moe_ffn requires a supported GluCombine, got {combine!r}")
     # Match recv_x's dtype so Triton compiles one binary regardless of whether the router passed fp32 or bf16 weights.
-    weights = sorted_weights.to(recv_x.dtype)
-    return _SonicMoEFunction.apply(recv_x, gate_up_proj, down_proj, offs, sorted_token_idx, weights, inv_map, combine)
+    weights = sorted_weights if sorted_weights.dtype == recv_x.dtype else sorted_weights.to(recv_x.dtype)
+    return _SonicMoEFunction.apply(
+        recv_x, gate_up_proj, down_proj, offs, sorted_token_idx, weights, inv_map, combine, cu_seqlens, padded_idx_i32
+    )
 
 
 def warm_sonic_moe_kernels(
@@ -795,7 +819,7 @@ def warm_sonic_moe_kernels(
             else torch.zeros((experts_per_rank, intermediate, hidden), device=device, dtype=dtype, requires_grad=True)
         )
         probe = torch.zeros((max(2, experts_per_rank), hidden), device=device, dtype=dtype)
-        use_quack = _uses_quack_gather(probe, gate_up_w, down_w)
+        use_quack = uses_quack_gather(probe, gate_up_w, down_w)
         # Quack plans are shape-independent, so 1 row/expert + explicit tier_override warms every tile tier without
         # allocating a 257-row activation buffer; F.grouped_mm needs both sides of GROUPED_MM_SMALL_TILE_DIM (128).
         sweep = (_WARMUP_ROWS_SMALL,) if use_quack else (_WARMUP_ROWS_SMALL, _WARMUP_ROWS_GROUPED_MM_LARGE)

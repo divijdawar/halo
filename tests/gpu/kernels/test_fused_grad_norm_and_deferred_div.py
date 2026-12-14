@@ -1,25 +1,17 @@
-#!/usr/bin/env python3
-"""GPU unit tests for optimizations #3 (deferred expert gradient division) and #4 (fused multi-tensor grad norm):
-- ``fused_grad_norm_sq`` numerical parity vs ``torch._foreach_norm`` & fp64 across dtypes, sizes, >512 tensors,
-  unaligned views, non-contiguous fallbacks, NaN/Inf, determinism, rapid back-to-back burst (>16 staging slots),
-  and zero host sync.
-- ``AdamWBF16(use_triton=True)`` bit-for-bit parity between ``defer_param_grad_scale(expert_ids, 1 / divisor)``
-  and in-place ``expert.grad.div_(divisor)`` across bf16 + fp32 params, divisors (2, 4, 8), and clip/no-clip.
-"""
+#!/usr/bin/env python
+"""GPU unit tests for deferred expert gradient division and the fused multi-tensor gradient norm kernel."""
 
 from __future__ import annotations
 
 from unittest.mock import patch
 
-import pytest
 import torch
 import torch.nn as nn
 
 from halo.kernels.fused_grad_norm import _MAX_STAGING_ENTRIES, _TABLE_SIZE, fused_grad_norm_sq
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.parallelism.grad_clipping import clip_coefficient
-
-pytestmark = pytest.mark.gpu
+from tests.common.harness import gpu_test_main, record_check
 
 
 def _fp64_norm_sq(shards: list[torch.Tensor]) -> torch.Tensor:
@@ -36,8 +28,7 @@ def _foreach_ref_norm_sq(shards: list[torch.Tensor]) -> torch.Tensor:
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2)
 
 
-@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32), ids=("bf16", "fp16", "fp32"))
-def test_fused_grad_norm_sq_matches_reference_across_shapes(dtype: torch.dtype):
+def _check_fused_grad_norm_sq_shapes(dtype: torch.dtype) -> None:
     torch.manual_seed(123)
     shapes = [
         (1,),
@@ -106,9 +97,7 @@ def test_fused_grad_norm_sq_nan_inf_determinism_burst_and_no_sync():
     assert torch.isinf(inf_out) and inf_out > 0
 
 
-@pytest.mark.parametrize("divisor", (2, 4, 8))
-@pytest.mark.parametrize("with_clip", (False, True), ids=("noclip", "clip"))
-def test_adamw_bf16_triton_deferred_expert_div_bit_exact(divisor: int, with_clip: bool):
+def _check_adamw_bf16_deferred_expert_div(divisor: int, with_clip: bool) -> None:
     torch.manual_seed(2026)
     # Mix bf16 experts (some divisible by 16, one tail shape), bf16 dense, and fp32 router params.
     specs = [
@@ -167,5 +156,27 @@ def test_adamw_bf16_triton_deferred_expert_div_bit_exact(divisor: int, with_clip
             )
 
 
+@gpu_test_main(exact_world_size=1, prefix="fused_grad_norm_and_deferred_div", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for label, dtype in (("bf16", torch.bfloat16), ("fp16", torch.float16), ("fp32", torch.float32)):
+        record_check(checks, f"grad_norm_shapes[{label}]", lambda d=dtype: _check_fused_grad_norm_sq_shapes(d))
+    record_check(
+        checks, "grad_norm_multi_chunk_mixed", test_fused_grad_norm_sq_multi_chunk_mixed_dtypes_unaligned_and_fallback
+    )
+    record_check(
+        checks, "grad_norm_nan_inf_burst_no_sync", test_fused_grad_norm_sq_nan_inf_determinism_burst_and_no_sync
+    )
+    for divisor in (2, 4, 8):
+        for with_clip in (False, True):
+            tag = "clip" if with_clip else "noclip"
+            record_check(
+                checks,
+                f"adamw_deferred_div[d={divisor},{tag}]",
+                lambda div=divisor, clip=with_clip: _check_adamw_bf16_deferred_expert_div(div, clip),
+            )
+    return {"checks": checks}
+
+
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    run()

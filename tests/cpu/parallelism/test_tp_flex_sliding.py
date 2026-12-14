@@ -125,7 +125,6 @@ def _worker(rank: int, case: str, checkpoint: str | None, dp: int, broken: str |
             key,
             value,
             attention_mask,
-            kwargs.get("sliding_window"),
             kwargs.get("scaling"),
         )
         calls.append({"declared": list(declared), "received": list(received), "admitted": admitted})

@@ -1,12 +1,7 @@
-"""Fused Blackwell-tuned multi-tensor L2 gradient norm-squared kernel.
+"""Fused multi-tensor L2 gradient norm-squared Triton kernel.
 
-Replaces PyTorch's ``torch._foreach_norm(shards, dtype=torch.float32)`` (which fires ~600 launches/step
-at ~2.24 TB/s on Gemma 4 EP2's 25 GB sharded gradients) with a deterministic multi-tensor Triton kernel
-that sweeps up to 512 contiguous tensors per launch with 128-bit vectorized loads (``~7.2 TB/s`` on B200),
-pre-allocated pinned staging buffers, and zero host syncs.
-
-Set ``HALO_FUSED_GRAD_NORM=0`` to disable and fall back to ``torch._foreach_norm``.
-"""
+Sweeps up to 512 contiguous CUDA gradient shards per launch with 128-bit vectorized loads, event-guarded pinned
+staging buffers, and zero host syncs (replacing ``torch._foreach_norm``). Set ``HALO_FUSED_GRAD_NORM=0`` to fall back."""
 
 from __future__ import annotations
 
@@ -18,8 +13,13 @@ import triton.language as tl
 
 from halo.env import env_flag
 
-_FUSED_GRAD_NORM_ENABLED = env_flag("HALO_FUSED_GRAD_NORM", True)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def fused_grad_norm_enabled() -> bool:
+    """Whether the fused multi-tensor gradient norm kernel is enabled (``HALO_FUSED_GRAD_NORM``, default on)."""
+    return env_flag("HALO_FUSED_GRAD_NORM", True)
+
 
 _TABLE_SIZE = 512
 _BLOCK_SIZE = 2048
@@ -130,19 +130,20 @@ class _NormStagingPool:
         return oldest
 
 
-_POOL_LOCK = threading.Lock()
-_POOLS: dict[int, _NormStagingPool] = {}
+_pool_lock = threading.Lock()
+_pools: dict[int, _NormStagingPool] = {}
+_warmed_keys: set[tuple[torch.dtype, int]] = set()
 
 
 def _get_pool(device: torch.device) -> _NormStagingPool:
     idx = device.index
-    pool = _POOLS.get(idx)
+    pool = _pools.get(idx)
     if pool is None:
-        with _POOL_LOCK:
-            pool = _POOLS.get(idx)
+        with _pool_lock:
+            pool = _pools.get(idx)
             if pool is None:
                 pool = _NormStagingPool(device)
-                _POOLS[idx] = pool
+                _pools[idx] = pool
     return pool
 
 
@@ -203,7 +204,7 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """Summed squared L2 norm of ``shards`` in fp32 as a 0-dim tensor on ``device`` (no host sync)."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    if not _FUSED_GRAD_NORM_ENABLED:
+    if not fused_grad_norm_enabled():
         return _fallback_norm_sq(shards, device)
 
     by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
@@ -233,3 +234,28 @@ def fused_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
 
     assert total is not None
     return total
+
+
+def warm_fused_grad_norm_kernels(
+    *,
+    dtypes: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float32),
+    device: torch.device | None = None,
+) -> None:
+    """Precompile the aligned and unaligned multi-tensor norm-squared kernels so no rank compiles on step 1."""
+    if not (torch.cuda.is_available() and fused_grad_norm_enabled()):
+        return
+    if device is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if device.type != "cuda":
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    for dtype in dtypes:
+        if dtype not in _SUPPORTED_DTYPES:
+            continue
+        key = (dtype, dev_idx)
+        if key in _warmed_keys:
+            continue
+        _warmed_keys.add(key)
+        buf = torch.zeros(32, device=device, dtype=dtype)
+        _launch_norm_sq_chunk([buf])
+        _launch_norm_sq_chunk([buf[1:]])

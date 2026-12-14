@@ -226,7 +226,7 @@ def patch_flex_attention_compile(reason: str):
         logger.info(f"Patched FlexAttention: disabled torch.compile wrapper ({reason})")
 
 
-def _fa4_bwd_pack_gqa_choices() -> tuple[str, ...]:
+def fa4_bwd_pack_gqa_choices() -> tuple[str, ...]:
     """Both of FA4's backward packing choices, unless the run pins one."""
     pinned = os.environ.get(FA4_BWD_PACK_GQA_ENV)
     return (pinned,) if pinned in ("0", "1") else ("0", "1")
@@ -256,7 +256,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         seq_len = max(WARMUP_MIN_SEQ_LEN, longest_window + _WARMUP_WINDOW_MARGIN)
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
-        pack_choices = _fa4_bwd_pack_gqa_choices()
+        pack_choices = fa4_bwd_pack_gqa_choices()
 
         def _warm(flash_fn, q_shape, kv_shape, *, causal=True, **kw) -> None:
             q, k, v = (torch.randn(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))

@@ -17,16 +17,15 @@ from halo.kernels.sonic_moe import (
     _QUACK_LARGE_GATHER_SWIZZLE,
     _QUACK_MAX_SWIZZLE,
     _QUACK_SMALL_TILE_M,
-    _QUACK_TILE_M,
     _QUACK_TILE_N,
-    _alloc_ragged_rows,
+    QUACK_TILE_M,
     _build_cu_seqlens,
     _build_padded_a_idx,
     _quack_run_role,
-    _uses_quack_gather,
     is_sonic_moe_supported,
     sonic_moe_enabled,
     sonic_moe_ffn,
+    uses_quack_gather,
 )
 
 _COMBINES = (
@@ -270,12 +269,12 @@ def test_quack_gather_predicate_and_cu_seqlens():
     padded = _build_padded_a_idx(idx)
     assert padded.dtype == torch.int32 and padded.shape == (4,) and padded.is_contiguous()
     assert padded.tolist() == [2, 0, 5, 1]
-    assert padded.untyped_storage().nbytes() >= (4 + _QUACK_TILE_M) * 4
+    assert padded.untyped_storage().nbytes() >= (4 + QUACK_TILE_M) * 4
 
     x_cpu = torch.empty((4, 16), dtype=torch.bfloat16)
     w1_cpu = torch.empty((2, 16, 32), dtype=torch.bfloat16)
     w2_cpu = torch.empty((2, 16, 16), dtype=torch.bfloat16)
-    assert _uses_quack_gather(x_cpu, w1_cpu, w2_cpu) is False
+    assert uses_quack_gather(x_cpu, w1_cpu, w2_cpu) is False
 
     fake_x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:0"), shape=(4, 16))
     fake_w1 = SimpleNamespace(shape=(2, 16, 32))
@@ -284,19 +283,19 @@ def test_quack_gather_predicate_and_cu_seqlens():
         patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(10, 0)),
         patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=(object(), object())),
     ):
-        assert _uses_quack_gather(fake_x, fake_w1, fake_w2) is True
+        assert uses_quack_gather(fake_x, fake_w1, fake_w2) is True
         unaligned_x = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:0"), shape=(4, 12))
-        assert _uses_quack_gather(unaligned_x, fake_w1, fake_w2) is False
+        assert uses_quack_gather(unaligned_x, fake_w1, fake_w2) is False
     with (
         patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(9, 0)),
         patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=(object(), object())),
     ):
-        assert _uses_quack_gather(fake_x, fake_w1, fake_w2) is False
+        assert uses_quack_gather(fake_x, fake_w1, fake_w2) is False
     with (
         patch("halo.kernels.sonic_moe.torch.cuda.get_device_capability", return_value=(10, 0)),
         patch("halo.kernels.sonic_moe._quack_gemm_ops", return_value=None),
     ):
-        assert _uses_quack_gather(fake_x, fake_w1, fake_w2) is False
+        assert uses_quack_gather(fake_x, fake_w1, fake_w2) is False
 
 
 def test_quack_run_role_reuses_plan_across_varying_shapes(monkeypatch):
@@ -345,17 +344,11 @@ def test_quack_run_role_reuses_plan_across_varying_shapes(monkeypatch):
     assert len(replays) == 3
     assert dispatches[0][0][5:9] == (_QUACK_SMALL_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
     assert dispatches[0][1]["max_swizzle_size"] == _QUACK_MAX_SWIZZLE
-    assert dispatches[1][0][5:9] == (_QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
+    assert dispatches[1][0][5:9] == (QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
     assert dispatches[1][1]["max_swizzle_size"] == _QUACK_MAX_SWIZZLE
-    assert dispatches[2][0][5:9] == (_QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
+    assert dispatches[2][0][5:9] == (QUACK_TILE_M, _QUACK_TILE_N, _QUACK_CLUSTER_M, _QUACK_CLUSTER_N)
     assert dispatches[2][1]["max_swizzle_size"] == _QUACK_LARGE_GATHER_SWIZZLE
     assert all(r[0][0] is fake_plan for r in replays)
-
-
-def test_alloc_ragged_rows_handles_empty_and_cpu_shapes():
-    for shape in ((0, 8), (4, 16), (17, 32)):
-        out = _alloc_ragged_rows(*shape, device=torch.device("cpu"), dtype=torch.bfloat16)
-        assert out.shape == shape and out.dtype == torch.bfloat16 and out.is_contiguous()
 
 
 if __name__ == "__main__":

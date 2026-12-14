@@ -548,5 +548,18 @@ def test_warmup_is_noop_on_cpu_and_leaves_flex_deterministic_mode_unset(monkeypa
     assert sdpa_flex_sliding._warmed_deterministic is None
 
 
+def test_key_bounds_under_inference_mode():
+    mask = _documents_mask([[20, 12]])
+    with torch.inference_mode():
+        bounds = sdpa_flex_sliding.row_key_intervals(mask.clone())
+        assert bounds is not None
+        first_k, last_k = bounds
+        plan = kernel._plan_key_ranges(1, 2, 2, 32, 32, 16, False, first_k, last_k)
+    assert len(plan) == 1
+    bh_start, bh_end, spans = plan[0]
+    assert (bh_start, bh_end) == (0, 2)
+    assert spans == [(0, 16, 0, 16), (16, 32, 0, 32)]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

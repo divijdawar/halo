@@ -115,12 +115,13 @@ def clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP_
 
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "pad_rows"])
 def _glu_fwd_kernel(
     gate_ptr,
     up_ptr,
     out_ptr,
     n_rows,
+    pad_rows,
     width,
     stride_gate,
     stride_up,
@@ -136,20 +137,23 @@ def _glu_fwd_kernel(
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = cols < width
+    total_rows = tl.zeros((), dtype=tl.int64) + n_rows + pad_rows
     for r in tl.static_range(ROWS):
         row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            out = gate * tl.sigmoid(gate) * up
-        elif ACTIVATION == 1:
-            activated, _ = gelu_tanh_terms(gate)
-            out = activated * up
-        else:
-            activated, up_g, _, _, _ = clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            out = activated * up_g
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        if row < n_rows:
+            gate = tl.load(gate_ptr + row * stride_gate + cols, mask=col_mask).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols, mask=col_mask).to(tl.float32)
+            if ACTIVATION == 0:
+                out = gate * tl.sigmoid(gate) * up
+            elif ACTIVATION == 1:
+                activated, _ = gelu_tanh_terms(gate)
+                out = activated * up
+            else:
+                activated, up_g, _, _, _ = clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+                out = activated * up_g
+            tl.store(out_ptr + row * width + cols, out, mask=col_mask)
+        elif row < total_rows:
+            tl.store(out_ptr + row * width + cols, tl.zeros((BLOCK_M,), dtype=out_ptr.dtype.element_ty), mask=col_mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -221,22 +225,30 @@ def _kernel_args(combine: GluCombine) -> dict:
     }
 
 
-def glu_forward_packed_into(gate_up: torch.Tensor, combine: GluCombine, out: torch.Tensor) -> None:
-    """Run the fused GLU forward kernel over a contiguous ``[N, 2M]`` tensor into caller-allocated ``out [N, M]``."""
+def glu_forward_packed_into(
+    gate_up: torch.Tensor, combine: GluCombine, out: torch.Tensor, *, pad_rows: int = 0
+) -> None:
+    """Run the fused GLU forward kernel over a contiguous ``[N, 2M]`` tensor into caller-allocated ``out [N, M]``.
+    When ``pad_rows > 0``, ``out``'s backing storage must hold ``pad_rows`` trailing rows, which the kernel zeroes in
+    the same launch."""
     n_rows = gate_up.shape[0]
-    if n_rows == 0:
+    if n_rows == 0 and pad_rows == 0:
         return
     width = gate_up.shape[-1] // 2
     gate, up = gate_up[:, :width], gate_up[:, width:]
-    grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    grid, tile = _glu_launch(n_rows + pad_rows, width)
+    _glu_fwd_kernel[grid](
+        gate, up, out, n_rows, pad_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile
+    )
 
 
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate, up, out, n_rows, 0, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile
+    )
     return out
 
 

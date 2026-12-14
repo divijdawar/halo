@@ -15,6 +15,7 @@ from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
+from halo.model_loading.liger.gemma4_fused import apply_gemma4_fused_modules
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
@@ -200,6 +201,10 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
         patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
+        if spec.fused_gemma4_modules:
+            gemma4_patched = apply_gemma4_fused_modules(module)
+            if gemma4_patched:
+                patched.append(f"Gemma4Fused({', '.join(gemma4_patched)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
         for name in spec.glu_mlp:
