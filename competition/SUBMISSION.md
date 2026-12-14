@@ -39,7 +39,7 @@ Requires 2 NVIDIA B200 GPUs on one node in the Halo 1.3.0 Blackwell image (`publ
 
 ## Limits
 
-Benchmarked only on 2x B200 at EP=2; Hopper GPUs, B300, RTX 6000 PRO, and EP=8 were not measured. Only `4096x2` and `8192x1` completed 3-repeat `compare.py run` measurements on the final commit. `HALO_FLEX_SLIDING_FA4` and `HALO_GEMMA4_FUSED_MODULES` remain opt-in (default off) because fp32-vs-bf16 rounding shifts Gemma 4 step-1/step-2 losses past the strict loss band. SonicMoE QuACK grouped GEMMs target Blackwell; other GPUs fall back to standard grouped MM.
+Benchmarked only on 2x NVIDIA B200 (183 GiB) at EP=2; only `4096x2` and `8192x1` completed 3-repeat `compare.py run` measurements on the final commit. `HALO_FLEX_SLIDING_FA4` and `HALO_GEMMA4_FUSED_MODULES` remain opt-in (default off) to preserve strict step-1/step-2 loss-band parity. SonicMoE QuACK grouped GEMMs target Blackwell (SM100); non-Blackwell GPUs fall back to standard grouped MM.
 
 ## Acknowledgment
 

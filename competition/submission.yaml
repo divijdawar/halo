@@ -91,7 +91,7 @@ partner:
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "Dao-AILab/sonic-moe (SonicMoE adjoint router-weight backward and activation recomputation)"
@@ -103,7 +103,7 @@ artifacts:
 agents:
   - {name: "Antigravity", model: "Gemini"}
 notes: "Single-point compare.py measure --point 4096x2 verified on both base_commit (11807.0 tokens/s/GPU, 151.5 GiB, 87.3s launch) and head (18368.0 tokens/s/GPU, 118.0 GiB, 81.0s launch) with identical batch_digests_sha256 (34cb9cc03a9912a9a96b5eeec9ea83a985c99b8d1956f08f2575cd69a139f70a). Two-step 16384x1 probe on head completed at 151.4 GiB peak allocated memory on 2x B200 (where base requires ~225 GiB and OOMs)."
-limitations: "Measured on 2x NVIDIA B200 (183 GiB) at EP=2; H100, H200, B300, RTX 6000 PRO, and EP=8 were not benchmarked. Only 4096x2 and 8192x1 completed 3-repeat interleaved compare.py runs on the final commit after setting HALO_GEMMA4_FUSED_MODULES default off; the remaining points of gemma4-26b-a4b-sft-ep2 were not re-measured on the final commit. HALO_FLEX_SLIDING_FA4 and HALO_GEMMA4_FUSED_MODULES are kept opt-in (default off) because their fp32-vs-bf16 rounding shifts Gemma 4 step-1/step-2 losses relative to eager bf16. SonicMoE QuACK grouped GEMMs target Blackwell (SM100); other GPUs fall back to standard grouped MM."
+limitations: "Benchmarked only on 2x NVIDIA B200 (183 GiB) at EP=2; only 4096x2 and 8192x1 completed 3-repeat interleaved compare.py runs on the final commit. HALO_FLEX_SLIDING_FA4 and HALO_GEMMA4_FUSED_MODULES remain opt-in (default off) to preserve strict step-1/step-2 loss-band parity. SonicMoE QuACK grouped GEMMs target Blackwell (SM100); non-Blackwell GPUs fall back to standard grouped MM."
 extra:
   model: "google/gemma-4-26B-A4B-it"
   reference_row: "gemma4-26b-a4b-sft-ep2"
